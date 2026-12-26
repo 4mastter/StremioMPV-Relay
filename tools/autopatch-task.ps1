@@ -10,8 +10,8 @@
   The task runs as you, without admin rights, with no window and at low priority, with no time limit
   because it may have to wait for an unpatched Stremio to be quit. The check takes about 0.3 s and
   nothing stays running unless Stremio needs the patch again while it's open. It
-  points at this copy of the repo: if you move the folder, run install.cmd again from the new place.
-  install.ps1 registers it; restore.ps1 deletes it.
+  points at this copy of the repo: if you move the folder, run install-full.cmd again from the new place.
+  install-full.ps1 registers it; restore.ps1 deletes it.
 
 .PARAMETER Remove  Delete the task
 .PARAMETER Status  Print whether the task exists, its last result and its next run
@@ -28,7 +28,7 @@ if ($Status) {
     $script = ($existing.Actions | Select-Object -First 1).Arguments -replace '^.*-File\s+"([^"]+)".*$', '$1'
     # conhost --headless always reports 0, so the result says little; the script's own log says more
     Write-Output ("{0}; at logon; last run {1}; runs {2}{3}" -f $existing.State, $last, $script,
-        $(if (Test-Path -LiteralPath $script) { '' } else { ' (MISSING: run install.cmd again)' }))
+        $(if (Test-Path -LiteralPath $script) { '' } else { ' (MISSING: run install-full.cmd again)' }))
     return
 }
 if ($Remove) {

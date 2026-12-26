@@ -1,8 +1,8 @@
 -- stream-watchdog.lua
 -- opens a new connection when the current one is too slow to keep up with the video.
--- works in the patched Stremio player and in standalone mpv.
+-- works in Stremio's player (quick and full setup) and in standalone mpv.
 --
--- debrid cdns sometimes hand out a connection that keeps sending, only far below the video's
+-- cdns sometimes hand out a connection that keeps sending, only far below the video's
 -- bitrate (a congested node or route). ffmpeg reconnects when nothing arrives for network-timeout
 -- seconds, never when data arrives slowly, so playback stops to buffer every few seconds until the
 -- server happens to close that connection. a new connection usually gets a fast path again.
@@ -18,13 +18,17 @@
 -- only remote streams that can seek are watched. local files, hls/dash and stremio's own streaming
 -- server (torrents on 127.0.0.1) are left alone.
 --
--- with relay.exe in ~~/relay (install.cmd builds it from tools\relay), remote http(s) links are
+-- with relay.exe in ~~/relay (the installer builds it from tools\relay), remote http(s) links are
 -- played through it instead: it runs on this pc only, downloads each range over several connections
 -- at once and replaces a slow connection in the background, so the player never has to seek. the
 -- seek trick above is then not needed and stays off. if the relay can't start, links play directly
 -- with the seek trick; if it stops during playback, it's started again on the same port, which
 -- ffmpeg's own reconnection finds. hls/dash playlists, links with credentials and links the player
 -- must send extra headers to play directly, and so does a link that fails to open through the relay.
+--
+-- a cdn that got too many requests refuses every connection from this address for a while (5 to
+-- 30 minutes and more have been seen). the relay notices and leaves a mark, and while playback can't go
+-- on this script says on screen that the server is refusing connections and that waiting is what helps.
 --
 -- options (script-opts/stream-watchdog.conf, optional): stall_seconds, max_reconnects, allow_local,
 -- relay (yes/no), relay_exe, relay_connections, relay_log.
@@ -41,7 +45,14 @@ local opts = {
     relay_exe = "~~/relay/relay.exe",
     relay_connections = 4, -- parallel connections per link
     relay_log = "~~/relay/relay.log",   -- sizes and speeds only, never links; empty = no log
+    relay_request_mb = 16, -- the player asks the relay for this much at a time; 0 = one request to the end
 }
+
+-- the quick setup (install.cmd) plays without an mpv config folder, so ~~/ leads nowhere: there it stands
+-- for the folder that has this scripts\ folder
+local base = not mp.get_property_bool("options/config", false) and
+    debug.getinfo(1, "S").source:match("^@(.*)[/\\]scripts[/\\][^/\\]+$") or nil
+if base then mp.find_config_file = function(name) return base .. "/" .. name end end
 options.read_options(opts, "stream-watchdog")
 
 local GRACE = 8            -- after loading or a seek, the cache gets this long to fill
@@ -51,6 +62,8 @@ local CHECK_AFTER = 6      -- the new connection's speed is judged this long aft
 local BUSY_LIMIT = 30      -- gives up on its own seeks if they haven't finished by then
 local ENOUGH = 1.5         -- a connection this many times the average bitrate keeps up: waits come from elsewhere
 local LOW_AHEAD = 1        -- with a slow connection, it doesn't wait for the stop once less than this is buffered
+local BLOCK_CHECK = 2      -- how often the relay's "the server is blocking this address" mark is looked at
+local BLOCK_NOTE = 6       -- and how often the message about it is shown again while playback can't go on
 local LOCAL_HOSTS = { ["127.0.0.1"] = true, ["localhost"] = true, ["[::1]"] = true, ["::1"] = true }
 
 local active = false
@@ -96,7 +109,10 @@ local function b64url(s)
     return table.concat(out)
 end
 
-local function expand(p) return mp.command_native({ "expand-path", p }) end
+local function expand(p)
+    if base and p:sub(1, 3) == "~~/" then return base .. p:sub(3) end
+    return mp.command_native({ "expand-path", p })
+end
 
 local function file_exists(p)
     local f = io.open(p, "rb")
@@ -116,8 +132,29 @@ local function read_ready()
     if port and token then return port, token end
 end
 
+-- relay.exe keeps <ready file>.blocked while a server refuses every connection from this address
+local blocked, block_checked, block_noted = false, -1e9, -1e9
+
+local function block_notice(t)
+    if t - block_checked < BLOCK_CHECK then return end
+    block_checked = t
+    local now_blocked = relay.running and file_exists(ready_file .. ".blocked")
+    if now_blocked ~= blocked then
+        blocked = now_blocked
+        publish("blocked", blocked)
+        if blocked then msg.warn("the server is refusing connections from this address") end
+    end
+    if not blocked or t - block_noted < BLOCK_NOTE then return end
+    -- only while nothing plays: opening the file or out of data. not when idle or paused by the user
+    if mp.get_property_bool("idle-active", true) or mp.get_property_bool("pause", false) then return end
+    if not mp.get_property_bool("core-idle", false) then return end
+    block_noted = t
+    mp.osd_message("The server is refusing connections for now. It stops by itself, usually within half an hour: wait instead of retrying", BLOCK_NOTE + 1)
+end
+
 local function start_relay()
     os.remove(ready_file)
+    os.remove(ready_file .. ".blocked")
     local args = { expand(opts.relay_exe), "--ready-file", ready_file,
         "--parent-pid", tostring(mp.get_property_number("pid", 0)),
         "--connections", tostring(opts.relay_connections) }
@@ -146,6 +183,24 @@ local function start_relay()
             msg.verbose(("the relay stopped (%s)"):format(tostring(code)))
         end
     end)
+end
+
+-- for this file only, the player asks the relay for the video a piece at a time (ffmpeg's request_size)
+-- and gives its connection a fixed receive buffer. the relay sends as long as the connection takes
+-- data, and on some windows builds (seen on 26300) a connection to 127.0.0.1 takes hundreds of
+-- megabytes nobody has read yet, because its receive buffer grows without limit: the relay then
+-- downloaded the whole file at full speed on every open, over and over. asked for one piece at a
+-- time, it only ever fetches what the player wants. an ffmpeg without request_size ignores it
+local direct_lavf = nil    -- stream-lavf-o as it was, for a link that ends up playing directly
+
+local function local_requests()
+    direct_lavf = mp.get_property_native("stream-lavf-o") or {}
+    local o = {}
+    for k, v in pairs(direct_lavf) do o[k] = v end
+    local mb = tonumber(opts.relay_request_mb) or 0
+    if mb > 0 then o.request_size = tostring(math.floor(mb * 1048576)) end
+    o.recv_buffer_size = "1048576"
+    mp.set_property_native("file-local-options/stream-lavf-o", o)
 end
 
 -- links the relay can't carry: hls/dash (their segments are named relative to the playlist's own
@@ -190,6 +245,7 @@ mp.add_hook("on_load", 50, function(hook)
         if port and relay.running then
             relay.port, relay.token = port, token
             mp.set_property("stream-open-filename", ("http://127.0.0.1:%d/%s/%s"):format(port, token, b64url(url)))
+            local_requests()
             relayed = url
             publish("relay", "yes")
             msg.info("playing through the relay")
@@ -213,6 +269,7 @@ mp.add_hook("on_load_fail", 50, function()
     relayed = false
     msg.warn("the link failed through the relay; playing it directly")
     publish("relay", "no: failed through the relay")
+    if direct_lavf then mp.set_property_native("file-local-options/stream-lavf-o", direct_lavf) end
     mp.set_property("stream-open-filename", "lavf://" .. url)
 end)
 
@@ -305,6 +362,7 @@ local function tick()
     local t = now()
     samples[#samples + 1] = { t, mp.get_property_number("cache-speed", 0) }
     while #samples > 0 and samples[1][1] < t - 10 do table.remove(samples, 1) end
+    block_notice(t)
     if not active then return end
     if own then
         if t - own.at > BUSY_LIMIT then own = nil; settle_at = t end

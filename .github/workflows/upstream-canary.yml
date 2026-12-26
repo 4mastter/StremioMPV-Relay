@@ -1,6 +1,7 @@
 name: Upstream canary
 
-# daily check that the patch still applies to the newest stremio-shell-ng tag and that it still builds.
+# daily check that the newest stremio-shell-ng tag still has the setting the quick setup uses, and that the
+# full setup's patch still applies and builds.
 # on failure it opens (or comments on) one tracking issue; when it passes again it closes that issue.
 
 on:
@@ -66,6 +67,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "git clone of $env:TAG failed" }
           "commit=$(git -C "$env:RUNNER_TEMP\shell" rev-parse HEAD)" >> $env:GITHUB_OUTPUT
 
+      - name: Stremio still loads the config named in mpv-config.txt (quick setup)
+        id: setting
+        shell: pwsh
+        run: |
+          $app = "$env:RUNNER_TEMP\shell\src\stremio_app"
+          if (-not (Select-String -LiteralPath "$app\mpv_config.rs" -Pattern '"mpv-config.txt"' -SimpleMatch -Quiet)) { throw 'mpv_config.rs no longer uses mpv-config.txt' }
+          if (-not (Select-String -LiteralPath "$app\stremio_player\player.rs" -Pattern 'initializer.load_config(' -SimpleMatch -Quiet)) { throw 'player.rs no longer loads that config before the player starts' }
+
       - name: Apply the patch (tools\apply-patch.ps1, Windows PowerShell 5.1)
         id: patch
         shell: powershell
@@ -83,10 +92,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'rustup failed' }
           rustup default stable
           cargo --version
-          # same as install.ps1: --locked first, then without it
+          # same as install-full.ps1: --locked first, then without it
           cargo build --release --locked --target x86_64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) {
-            Write-Host '::warning::the build with --locked failed; retrying without it, as install.ps1 does'
+            Write-Host '::warning::the build with --locked failed; retrying without it, as install-full.ps1 does'
             cargo build --release --target x86_64-pc-windows-msvc
             if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' }
           }
@@ -99,7 +108,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.tag.outputs.tag }}
           COMMIT: ${{ steps.clone.outputs.commit }}
-          STAGE: ${{ steps.patch.outcome == 'failure' && 'applying the patch' || steps.build.outcome == 'failure' && 'building' || 'preparing (tag lookup or clone)' }}
+          STAGE: ${{ steps.setting.outcome == 'failure' && 'checking the setting that install.cmd uses' || steps.patch.outcome == 'failure' && 'applying the patch' || steps.build.outcome == 'failure' && 'building' || 'preparing (tag lookup or clone)' }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           $body = @(

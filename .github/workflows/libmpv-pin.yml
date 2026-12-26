@@ -1,0 +1,145 @@
+name: libmpv pin
+
+# weekly check that the libmpv pinned in config/mpv-pin.json stays downloadable. shinchiro's github
+# releases keep about 30 builds; the weekly ones are also on sourceforge, and a pin that names that
+# copy as its mirror keeps installing after github drops it (see tools/mpv-pin.ps1).
+# a pin without a mirror gets a pull request that moves it to the newest mirrored build, with ci started
+# on its branch (a pull request opened by a workflow doesn't start it by itself). whatever this can't
+# do ends in one tracking issue; when it passes again it closes that issue.
+#
+# the pull request needs "Allow GitHub Actions to create and approve pull requests" under
+# Settings > Actions > General. without it the branch is still pushed and the issue says so.
+
+on:
+  schedule:
+    - cron: '23 6 * * 1'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'move the pin to this shinchiro tag (empty = only if needed, to the newest mirrored build)'
+        required: false
+        default: ''
+
+permissions: {}
+
+concurrency:
+  group: libmpv-pin
+  cancel-in-progress: false
+
+env:
+  ISSUE_TITLE: 'libmpv pin: the pinned build needs attention'
+
+jobs:
+  pin:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      actions: write
+    steps:
+      # the token stays in the checkout: the branch with the new pin is pushed with it
+      - uses: actions/checkout@v7
+
+      - name: Check the pin
+        id: check
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .\tools\mpv-pin.ps1
+
+      - name: Move the pin to a mirrored build
+        id: update
+        if: steps.check.outputs.status == 'no-mirror' || inputs.tag != ''
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WANTED: ${{ inputs.tag }}
+        run: |
+          $a = @{ Update = $true; WorkDir = "$env:RUNNER_TEMP\pin" }
+          if ($env:WANTED) { $a.Tag = $env:WANTED }
+          .\tools\mpv-pin.ps1 @a
+
+      - name: Open the pull request and start CI on its branch
+        id: pr
+        if: steps.update.outputs.tag != ''
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.update.outputs.tag }}
+          MPV_VERSION: ${{ steps.update.outputs.mpv_version }}
+          BASE: ${{ github.event.repository.default_branch }}
+        run: |
+          $branch = "bot/libmpv-pin-$env:TAG"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git switch -c $branch
+          git add config/mpv-pin.json AGENTS.md
+          git commit -m "chore: pin libmpv $env:TAG ($env:MPV_VERSION)"
+          if ($LASTEXITCODE -ne 0) { throw 'nothing to commit' }
+          git push --force origin $branch
+          if ($LASTEXITCODE -ne 0) { throw 'could not push the branch' }
+          gh workflow run ci.yml --repo $env:GITHUB_REPOSITORY --ref $branch
+          if ($LASTEXITCODE -ne 0) { throw 'could not start CI on the branch' }
+          $body = @(
+            "Moves the pinned libmpv to shinchiro ``$env:TAG`` ($env:MPV_VERSION).",
+            '',
+            'The archive and the player package were downloaded from GitHub and from SourceForge and are the same bytes, with the SHA-256 GitHub reports. Unlike a GitHub release, the SourceForge copy stays, so this pin keeps installing.',
+            '',
+            "CI was started on this branch by hand (see the Actions tab, branch ``$branch``): a pull request opened by a workflow doesn't start it. Merge only when it's green, and after trying the build in Stremio: the network tests matter most.",
+            '',
+            'Existing installs keep their libmpv until the user runs this version''s install-full.cmd.'
+          ) -join "`n"
+          $file = Join-Path $env:RUNNER_TEMP 'pr-body.md'
+          Set-Content -LiteralPath $file -Value $body -Encoding utf8NoBOM
+          $open = gh pr list --repo $env:GITHUB_REPOSITORY --head $branch --state open --json number | ConvertFrom-Json
+          if (-not $open) {
+            gh pr create --repo $env:GITHUB_REPOSITORY --base $env:BASE --head $branch --title "Pin libmpv $env:TAG" --body-file $file
+            if ($LASTEXITCODE -ne 0) { throw 'could not open the pull request' }
+          }
+
+      - name: The mirror doesn't answer
+        id: mirror
+        if: steps.check.outputs.status == 'mirror-down'
+        shell: pwsh
+        run: throw 'the pin names a mirror that does not serve the pinned build right now'
+
+      - name: Open or update the tracking issue
+        if: failure()
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STATUS: ${{ steps.check.outputs.status }}
+          ON_GITHUB: ${{ steps.check.outputs.on_github }}
+          TAG: ${{ steps.update.outputs.tag }}
+          STAGE: ${{ steps.check.outcome == 'failure' && 'checking the pin' || steps.update.outcome == 'failure' && 'moving the pin to a mirrored build' || steps.pr.outcome == 'failure' && 'opening the pull request' || 'checking the mirror' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          $body = @(
+            "The libmpv pin check failed while **$env:STAGE**.",
+            '',
+            "- pin status: ``$(if ($env:STATUS) { $env:STATUS } else { 'unknown' })``, still on GitHub: ``$(if ($env:ON_GITHUB) { $env:ON_GITHUB } else { 'unknown' })``",
+            "- new pin: $(if ($env:TAG) { "``$env:TAG``, pushed as branch ``bot/libmpv-pin-$env:TAG`` if the push worked" } else { 'none' })",
+            "- run: $env:RUN_URL",
+            '',
+            'A pin without a mirror stops installing when shinchiro''s GitHub releases drop its build (they keep about 30). `tools\mpv-pin.ps1 -Update` moves it by hand; see "Updating the pinned libmpv" in CONTRIBUTING.md.',
+            'If only the pull request failed, turn on "Allow GitHub Actions to create and approve pull requests" under Settings > Actions > General, or open it from the branch.'
+          ) -join "`n"
+          $file = Join-Path $env:RUNNER_TEMP 'issue-body.md'
+          Set-Content -LiteralPath $file -Value $body -Encoding utf8NoBOM
+          $open = gh issue list --repo $env:GITHUB_REPOSITORY --state open --limit 500 --json number,title | ConvertFrom-Json |
+            Where-Object { $_.title -eq $env:ISSUE_TITLE } | Select-Object -First 1
+          if ($open) { gh issue comment $open.number --repo $env:GITHUB_REPOSITORY --body-file $file }
+          else { gh issue create --repo $env:GITHUB_REPOSITORY --title $env:ISSUE_TITLE --body-file $file }
+          if ($LASTEXITCODE -ne 0) { throw 'could not open or update the issue' }
+
+      - name: Close the tracking issue once it passes again
+        if: success()
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $open = gh issue list --repo $env:GITHUB_REPOSITORY --state open --limit 500 --json number,title | ConvertFrom-Json |
+            Where-Object { $_.title -eq $env:ISSUE_TITLE } | Select-Object -First 1
+          if ($open) { gh issue close $open.number --repo $env:GITHUB_REPOSITORY --comment 'The pin check passes again.' }

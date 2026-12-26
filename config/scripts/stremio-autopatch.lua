@@ -1,6 +1,6 @@
 -- stremio-autopatch.lua
 -- when the patched player starts with stremio, starts tools\autopatch.ps1 -WaitPid <stremio's pid>
--- from the repo folder install.cmd ran from (its path is in ~~/autopatch-path.txt). that sleeps until
+-- from the copy of the program install-full.cmd made (its path is in ~~/autopatch-path.txt). that sleeps until
 -- stremio's process ends, however it ends: quit from the tray icon, an update ("install now" runs
 -- the installer and exits), a crash. then it waits for stremio's updater, puts the patch back if an
 -- update replaced it, and exits. so it lives exactly as long as stremio does.
@@ -8,7 +8,7 @@
 -- this can't wait for mpv's shutdown event instead: stremio ends its process without shutting the
 -- player down, so scripts never see it.
 --
--- install.cmd writes ~~/autopatch-path.txt only when the automatic re-patching was accepted, and
+-- install-full.cmd writes ~~/autopatch-path.txt only when the automatic re-patching was accepted, and
 -- restore.cmd deletes it; without it this script does nothing. a standalone mpv reads its own config
 -- folder, so it never finds the file. a second copy started for the same stremio exits at once.
 

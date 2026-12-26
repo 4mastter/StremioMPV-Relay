@@ -47,7 +47,7 @@ New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 Get-ChildItem -LiteralPath $logDir -File | Remove-Item
 
 # ------------------------------------------------------------------ what the repo's options imply
-$opts = @{ sub_scale = '0'; sub_alpha = '0.88'; guard_seconds = '30' }   # the script's own defaults
+$opts = @{ enabled = 'yes'; sub_scale = '0'; sub_alpha = '0.88'; guard_seconds = '30' }   # the script's own defaults
 foreach ($kv in (Read-KeyValueConf $ScriptOpts)) { $opts[$kv.Name] = $kv.Value }
 $scriptOptArgs = @($opts.Keys | Sort-Object | ForEach-Object { "original-tracks-$_=$($opts[$_])" })
 $forcedScale = [double]::Parse($opts.sub_scale, $inv)
@@ -78,17 +78,18 @@ function Get-StremioInterference($Fixture, $Style) {
 # a case is a fixture plus what the fake stremio does (-Style $null: no stremio at all) and extra actions
 function Get-TestCase {
     param([string]$Name, $Fixture, $Style = $defaultStyle, [string[]]$Extra = @(), [string]$ExpectSid = $Fixture.expectSid,
-          [int]$Quit = $Fixture.quit, [string]$About = $Fixture.about)
+          [string]$ExpectAid = $Fixture.expectAid, [int]$Quit = $Fixture.quit, [string]$About = $Fixture.about,
+          [switch]$Off, [string[]]$MpvArgs = @())
     $acts = @()
     if ($Style) { $acts += Get-StremioInterference -Fixture $Fixture -Style $Style }
     $acts += $Extra
     if ($Fixture.acts) { $acts += $Fixture.acts }
     [pscustomobject]@{
         Name = $Name; Fixture = $Fixture; About = $About; Acts = ($acts | Where-Object { $_ }) -join ';'
-        ExpectSid = $ExpectSid; ExpectAid = $Fixture.expectAid; Quit = $Quit
+        ExpectSid = $ExpectSid; ExpectAid = $ExpectAid; Quit = $Quit; Off = [bool]$Off; MpvArgs = $MpvArgs
         ExpectScale = $(if ($forcedScale -gt 0) { $forcedScale } elseif ($Style) { [double]::Parse($Style.Scale, $inv) } else { 1.0 })
-        ExpectText = @(Get-ExpectedColor -Given $Style.Text -Rgb 'FFFFFF')
-        ExpectOutline = @(Get-ExpectedColor -Given $Style.Outline -Rgb '000000')
+        ExpectText = @(if ($Off) { '#FFFFFFFF' } else { Get-ExpectedColor -Given $Style.Text -Rgb 'FFFFFF' })
+        ExpectOutline = @(if ($Off) { '#FF000000' } else { Get-ExpectedColor -Given $Style.Outline -Rgb '000000' })
         Process = $null; Watch = $null; Killed = $false; Log = Join-Path $logDir $Name
     }
 }
@@ -111,6 +112,11 @@ $more = @(
        ExpectSid = "$(@($fx['no-english'].subs).Count + 1)"; About = "no English embedded: Stremio's addon subtitle stays" }
     @{ Name = 'addon-fake-only'; Fixture = $fx['fake-only']; Extra = '2.5:!sub-add=addon.srt'
        ExpectSid = "$(@($fx['fake-only'].subs).Count + 1)"; About = 'English-tagged tracks are fake: the addon subtitle Stremio picked comes back' }
+    @{ Name = 'off'; Fixture = $fx['tagged']; Off = $true; Extra = '3:sid=3'; ExpectSid = '3'; ExpectAid = '1'; Quit = 8
+       About = "enabled=no: Stremio's own tracks and colors stay" }
+    @{ Name = 'off-no-english'; Fixture = $fx['tagged']; Off = $true; Style = $null; ExpectSid = 'no'; ExpectAid = '1'; Quit = 5
+       MpvArgs = @('--alang=eng,en', '--slang=eng,en', '--subs-fallback=no', '--subs-fallback-forced=no')
+       About = "enabled=no: mpv.conf's preference for English is undone too" }
 )
 foreach ($m in $more) { [void]$cases.Add((Get-TestCase @m)) }
 # powershell -File passes "a,b" as one string
@@ -130,9 +136,10 @@ try {
         while ($queue.Count -and $running.Count -lt $MaxParallel) {
             $c = $queue.Dequeue()
             $so = @("harness-quit=$($c.Quit)", "harness-acts=$($c.Acts)") + $scriptOptArgs
+            if ($c.Off) { $so = $so -replace 'original-tracks-enabled=yes', 'original-tracks-enabled=no' }
             $a = @('--no-config', '--vo=null', '--ao=null', '--keep-open=yes', '--msg-color=no',
                    '--msg-level=all=error,harness=info,original_tracks=info', "--script=$harness", "--script=$Script",
-                   "--script-opts=$($so -join ',')", (Join-Path $fixDir $c.Fixture.file))
+                   "--script-opts=$($so -join ',')") + $c.MpvArgs + @((Join-Path $fixDir $c.Fixture.file))
             $c.Process = Start-LoggedProcess -FilePath $Mpv -Arguments $a -LogBase $c.Log
             $c.Watch = [Diagnostics.Stopwatch]::StartNew()
             [void]$running.Add($c)

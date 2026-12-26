@@ -2,7 +2,7 @@
 <#
 .SYNOPSIS
   Runs every test suite: lint (PowerShell 5.1 parser + PSScriptAnalyzer), the https config helpers, the
-  track script tests, the network tests and the relay tests. Exits with 1 if any suite fails.
+  quick setup, the track script tests, the network tests and the relay tests. Exits with 1 if any suite fails.
 
 .DESCRIPTION
   Needs mpv.com (a recent shinchiro build, like the pinned libmpv), ffmpeg, Python 3 and openssl. They are
@@ -18,6 +18,7 @@
 .PARAMETER AnalyzerPath  PSScriptAnalyzer module to import instead of the installed one
 .PARAMETER SkipLint      Skip the static checks
 .PARAMETER SkipConfig    Skip the tests of tools\ca-bundle.ps1
+.PARAMETER SkipQuick     Skip the quick setup tests (install.ps1 and restore.ps1 on fake folders)
 .PARAMETER SkipLua       Skip the track script tests
 .PARAMETER SkipNetwork   Skip the network tests
 .PARAMETER SkipRelay     Skip the relay tests (tools\relay)
@@ -36,6 +37,7 @@ param(
     [string]$AnalyzerPath,
     [switch]$SkipLint,
     [switch]$SkipConfig,
+    [switch]$SkipQuick,
     [switch]$SkipLua,
     [switch]$SkipNetwork,
     [switch]$SkipRelay
@@ -46,6 +48,7 @@ $ErrorActionPreference = 'Stop'
 $suites = @()
 if (-not $SkipLint) { $suites += 'lint' }
 if (-not $SkipConfig) { $suites += 'config' }
+if (-not $SkipQuick) { $suites += 'quick' }
 if (-not $SkipLua) { $suites += 'lua' }
 if (-not $SkipNetwork) { $suites += 'network' }
 if (-not $SkipRelay -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'relay\run-relay-tests.ps1'))) { $suites += 'relay' }
@@ -78,6 +81,10 @@ $summary = foreach ($s in $suites) {
             'config' {
                 $a = @{ WorkDir = $WorkDir }; if ($Mpv) { $a.Mpv = $Mpv }
                 & (Join-Path $PSScriptRoot 'config\run-config-tests.ps1') @a
+            }
+            'quick' {
+                $a = @{ WorkDir = $WorkDir }; if ($Mpv) { $a.Mpv = $Mpv }
+                & (Join-Path $PSScriptRoot 'quick\run-quick-tests.ps1') @a
             }
             'lua' { & (Join-Path $PSScriptRoot 'lua\run-track-tests.ps1') -Mpv $Mpv -Ffmpeg $Ffmpeg -WorkDir $WorkDir -MaxParallel $MaxParallel }
             'network' { & (Join-Path $PSScriptRoot 'network\run-network-tests.ps1') -Mpv $Mpv -Ffmpeg $Ffmpeg -Python $Python -OpenSsl $OpenSsl -WorkDir $WorkDir }

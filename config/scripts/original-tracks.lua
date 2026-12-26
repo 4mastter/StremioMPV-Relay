@@ -1,6 +1,6 @@
 -- original-tracks.lua
 -- picks the original audio and full English subtitles embedded in the file.
--- works in the patched Stremio player and in standalone mpv.
+-- works in Stremio's player (quick and full setup) and in standalone mpv.
 --
 -- some releases lie about subtitle languages (tracks tagged "eng" that are really czech, greek,
 -- chinese...), so subtitles are verified by their actual text: the most likely candidate is shown
@@ -12,18 +12,33 @@
 -- subtitle size stays under stremio's control; only its default solid colors get a softer opacity.
 -- if the file has no english subtitles of its own, stremio is free to use addon subtitles.
 --
--- options (script-opts/original-tracks.conf): sub_scale, sub_alpha, guard_seconds.
+-- options (script-opts/original-tracks.conf): enabled (yes/no), sub_scale, sub_alpha, guard_seconds.
 -- format: one key=value per line, no spaces around '=', comments on their own line, no BOM.
 
 local msg = require "mp.msg"
 local options = require "mp.options"
 
 local opts = {
+    enabled = true,        -- false = leave tracks, size and colors alone
     sub_scale = 0,         -- force a subtitle size (mpv sub-scale); 0 = use stremio's size setting
     sub_alpha = 0.88,      -- opacity used instead of stremio's default solid colors (1 = leave them)
     guard_seconds = 30,    -- how long stremio's own track changes are reverted after load
 }
+-- the quick setup (install.cmd) plays without an mpv config folder: the options file is looked for next
+-- to this scripts\ folder
+local base = not mp.get_property_bool("options/config", false) and
+    debug.getinfo(1, "S").source:match("^@(.*)[/\\]scripts[/\\][^/\\]+$") or nil
+if base then mp.find_config_file = function(name) return base .. "/" .. name end end
 options.read_options(opts, "original-tracks")
+if not opts.enabled then
+    msg.info("off (enabled=no)")
+    -- mpv.conf's preference for english goes back to mpv's own defaults too, unless the user changed it
+    for name, v in pairs({ alang = { "eng,en", "" }, slang = { "eng,en", "" },
+        ["subs-fallback"] = { "no", "default" }, ["subs-fallback-forced"] = { "no", "yes" } }) do
+        if mp.get_property(name) == v[1] then mp.set_property(name, v[2]) end
+    end
+    return
+end
 -- below ~0.2 the subtitles would be practically invisible
 if opts.sub_alpha < 1 then opts.sub_alpha = math.max(0.2, opts.sub_alpha) end
 

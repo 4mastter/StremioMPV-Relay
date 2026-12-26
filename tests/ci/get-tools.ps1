@@ -5,9 +5,10 @@
 
 .DESCRIPTION
   mpv: the player package mpv-x86_64-<date>-git-<hash>.7z from the same shinchiro release as
-  config\mpv-pin.json. Its SHA-256 must match the digest GitHub's API reports for that asset, and the
-  release's libmpv asset must still match the pin, so the tests run the same build users install.
-  The player must also report the pinned mpvVersion.
+  config\mpv-pin.json, so the tests run the same build users install. A pin made by tools\mpv-pin.ps1
+  names its SHA-256 and a mirror for when GitHub has dropped the release. For an older pin, its
+  SHA-256 must match the digest GitHub's API reports for that asset, and the release's libmpv asset
+  must still match the pin. The player must also report the pinned mpvVersion.
   ffmpeg: a release build by gyan.dev (the Windows builds ffmpeg.org links to), from its GitHub
   releases (GyanD/codexffmpeg), checked against -FfmpegSha256 and GitHub's digest.
   If the machine has no Vulkan loader (no GPU driver), a stand-in vulkan-1.dll is built for mpv.exe.
@@ -54,11 +55,18 @@ function Get-Sha256Digest($Asset) {
     $Matches[1]
 }
 
-function Save-VerifiedFile([string]$Url, [string]$Sha256, [string]$OutFile) {
+function Save-VerifiedFile([string[]]$Url, [string]$Sha256, [string]$OutFile) {
     $ok = (Test-Path -LiteralPath $OutFile) -and (Get-FileHash -LiteralPath $OutFile -Algorithm SHA256).Hash.ToLower() -eq $Sha256
-    if (-not $ok) {
-        Invoke-WebRequest $Url -OutFile "$OutFile.part" -UseBasicParsing -Headers @{ 'User-Agent' = 'StremioMPV-Relay-ci' }
-        Move-Item -LiteralPath "$OutFile.part" -Destination $OutFile -Force
+    # the next url is tried only when one can't be downloaded; a wrong hash stops below
+    for ($i = 0; -not $ok -and $i -lt $Url.Count; $i++) {
+        try {
+            Invoke-WebRequest $Url[$i] -OutFile "$OutFile.part" -UseBasicParsing -Headers @{ 'User-Agent' = 'StremioMPV-Relay-ci' }
+            Move-Item -LiteralPath "$OutFile.part" -Destination $OutFile -Force
+            $ok = $true
+        } catch {
+            if ($i + 1 -ge $Url.Count) { throw }
+            Write-Host "    $($Url[$i]): $($_.Exception.Message); trying the mirror"
+        }
     }
     $hash = (Get-FileHash -LiteralPath $OutFile -Algorithm SHA256).Hash.ToLower()
     if ($hash -ne $Sha256) {
@@ -83,12 +91,23 @@ $pin = Get-Content -LiteralPath $PinFile -Raw | ConvertFrom-Json
 if ($pin.asset -notmatch '^mpv-dev-(x86_64-\d{8}-git-[0-9a-f]+\.7z)$') { throw "unexpected asset name in mpv-pin.json: $($pin.asset)" }
 $mpvName = "mpv-$($Matches[1])"
 Write-Section "mpv: shinchiro release $($pin.tag)"
-$dev = Get-ReleaseAsset -Repo 'shinchiro/mpv-winbuild-cmake' -Tag $pin.tag -Name $pin.asset
-if ((Get-Sha256Digest $dev) -ne $pin.sha256) { throw "GitHub's digest for $($pin.asset) is $($dev.digest), but mpv-pin.json says $($pin.sha256)" }
-$player = Get-ReleaseAsset -Repo 'shinchiro/mpv-winbuild-cmake' -Tag $pin.tag -Name $mpvName
-$playerSha = Get-Sha256Digest $player
-if (-not $playerSha) { throw "GitHub reports no sha256 digest for $mpvName" }
-Write-Host "    $($pin.asset) matches the pin; player package $mpvName, sha256 $playerSha"
+if ($pin.playerSha256) {
+    # a pin made by tools\mpv-pin.ps1 names the player package, its hash and a mirror, so the tests
+    # still run after github has dropped the release (shinchiro keeps about 30)
+    if ($pin.playerAsset -ne $mpvName) { throw "playerAsset in mpv-pin.json is $($pin.playerAsset), expected $mpvName" }
+    $playerSha = $pin.playerSha256
+    $playerUrls = @("https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/$($pin.tag)/$mpvName")
+    if ($pin.playerMirror) { $playerUrls += $pin.playerMirror }
+    Write-Host "    player package $mpvName, sha256 $playerSha (from mpv-pin.json)"
+} else {
+    $dev = Get-ReleaseAsset -Repo 'shinchiro/mpv-winbuild-cmake' -Tag $pin.tag -Name $pin.asset
+    if ((Get-Sha256Digest $dev) -ne $pin.sha256) { throw "GitHub's digest for $($pin.asset) is $($dev.digest), but mpv-pin.json says $($pin.sha256)" }
+    $player = Get-ReleaseAsset -Repo 'shinchiro/mpv-winbuild-cmake' -Tag $pin.tag -Name $mpvName
+    $playerSha = Get-Sha256Digest $player
+    if (-not $playerSha) { throw "GitHub reports no sha256 digest for $mpvName" }
+    $playerUrls = @($player.browser_download_url)
+    Write-Host "    $($pin.asset) matches the pin; player package $mpvName, sha256 $playerSha"
+}
 
 Write-Section "ffmpeg: gyan.dev $FfmpegTag"
 $ff = Get-ReleaseAsset -Repo 'GyanD/codexffmpeg' -Tag $FfmpegTag -Name $FfmpegAsset
@@ -101,7 +120,7 @@ if ($DryRun) { return }
 $downloads = Join-Path $Dest 'downloads'
 New-Item -ItemType Directory -Force -Path $downloads | Out-Null
 
-Save-VerifiedFile -Url $player.browser_download_url -Sha256 $playerSha -OutFile (Join-Path $downloads $mpvName)
+Save-VerifiedFile -Url $playerUrls -Sha256 $playerSha -OutFile (Join-Path $downloads $mpvName)
 $mpvDir = Join-Path $Dest 'mpv'
 Expand-7z -Archive (Join-Path $downloads $mpvName) -To $mpvDir
 if (-not (Test-Path -LiteralPath "$mpvDir\mpv.com")) { throw "mpv.com not found in $mpvName" }

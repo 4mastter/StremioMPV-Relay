@@ -1,4 +1,4 @@
-// local http relay for mpv. it serves a remote file (a debrid cdn link) to the player and fetches the
+// local http relay for mpv. it serves a remote file (a cdn link) to the player and fetches the
 // requested byte range over several parallel connections, replacing any connection that stalls or
 // turns slow. urls, redirect targets, query strings and headers are never logged.
 using System;
@@ -36,7 +36,7 @@ namespace StremioMpvRelay
         public int ParentPid;
         public double IdleExit = 300;
         public int Connections = 4;
-        public int ChunkMb = 4;
+        public int ChunkMb = 16;
         public string LogPath;
         public string TestCa;
 
@@ -186,8 +186,267 @@ namespace StremioMpvRelay
         public RelayError(string msg) : base(msg) { }
     }
 
-    // one http/1.1 request on a tcp connection of its own (HttpWebRequest pools and reuses sockets and
-    // can sit on a reset for seconds). Abort() works from any thread: it closes the socket
+    // an idle keep-alive connection
+    sealed class IdleConn
+    {
+        public Socket Sock;
+        public Stream Stream;
+        public double Since;
+    }
+
+    // idle keep-alive connections by scheme, host and port. a cdn that sees a few hundred new tls
+    // connections a minute from one address resets all of them and refuses new ones for minutes (one per
+    // 4 MB piece did that), so a finished request leaves its connection here for the next one
+    static class ConnPool
+    {
+        const double MaxIdle = 15;
+        const int MaxPerHost = 8;
+        static readonly Dictionary<string, List<IdleConn>> idle = new Dictionary<string, List<IdleConn>>();
+
+        public static string Key(Uri u)
+        {
+            return u.Scheme + "://" + u.IdnHost.ToLowerInvariant() + ":" + u.Port.ToString(CultureInfo.InvariantCulture);
+        }
+
+        // the most recently used one the server hasn't closed, or null
+        public static IdleConn Take(string key)
+        {
+            while (true)
+            {
+                IdleConn c;
+                lock (idle)
+                {
+                    List<IdleConn> list;
+                    if (!idle.TryGetValue(key, out list) || list.Count == 0) return null;
+                    c = list[list.Count - 1];
+                    list.RemoveAt(list.Count - 1);
+                }
+                if (Clock.Now - c.Since < MaxIdle && Alive(c.Sock)) return c;
+                Close(c);
+            }
+        }
+
+        public static void Put(string key, IdleConn c)
+        {
+            c.Since = Clock.Now;
+            lock (idle)
+            {
+                List<IdleConn> list;
+                if (!idle.TryGetValue(key, out list)) { list = new List<IdleConn>(); idle[key] = list; }
+                if (list.Count < MaxPerHost) { list.Add(c); return; }
+            }
+            Close(c);
+        }
+
+        public static void Sweep(double now)
+        {
+            var old = new List<IdleConn>();
+            lock (idle)
+            {
+                foreach (var list in idle.Values)
+                {
+                    for (int i = list.Count - 1; i >= 0; i--)
+                        if (now - list[i].Since >= MaxIdle) { old.Add(list[i]); list.RemoveAt(i); }
+                }
+            }
+            foreach (var c in old) Close(c);
+        }
+
+        // readable with nothing to read: the server closed it. bytes waiting (a tls ticket or alert) are
+        // left to the next request, which falls back to a new connection if they were a goodbye
+        static bool Alive(Socket s)
+        {
+            try { return !(s.Poll(0, SelectMode.SelectRead) && s.Available == 0); }
+            catch (Exception) { return false; }
+        }
+
+        static void Close(IdleConn c) { try { c.Sock.Close(); } catch (Exception) { } }
+    }
+
+    // new connections per server (scheme, host, port): at most `Burst` at once and `Rate` a second after
+    // that, and none for a while when they keep failing (a cdn that resets everything is blocking this
+    // address: hammering it only makes the block last). reused connections don't pass through here.
+    // it also counts the requests in flight to a server, all sessions together: never more than
+    // `--connections` (download services advise 4 or less)
+    static class HostGate
+    {
+        const double Burst = 10, Rate = 1.5, FailWindow = 10, MaxCool = 60;
+        const int FailsToCool = 3;
+        // the third pause in a row with nothing answered in between: the server refuses this address. the
+        // mark lasts until it answers, or until nothing has been tried for a while
+        const double BlockedCool = 8, BlockedFor = 90;
+        const double SilentCool = 4;
+
+        sealed class State
+        {
+            public double Tokens = Burst, At = Clock.Now, CoolUntil, Cool, LastFail = -1000;
+            public int Fails, Busy;
+            public bool Blocked;
+        }
+
+        static readonly Dictionary<string, State> states = new Dictionary<string, State>();
+
+        static State Get(string key)
+        {
+            State s;
+            if (!states.TryGetValue(key, out s)) { s = new State(); states[key] = s; }
+            return s;
+        }
+
+        // waits for a slot; false when `aborted` turns true meanwhile
+        public static bool Acquire(string key, Func<bool> aborted)
+        {
+            while (true)
+            {
+                double wait;
+                lock (states)
+                {
+                    var s = Get(key);
+                    double now = Clock.Now;
+                    s.Tokens = Math.Min(Burst, s.Tokens + (now - s.At) * Rate);
+                    s.At = now;
+                    if (now >= s.CoolUntil && s.Tokens >= 1) { s.Tokens -= 1; return true; }
+                    wait = Math.Max(s.CoolUntil - now, (1 - s.Tokens) / Rate);
+                }
+                if (aborted()) return false;
+                Thread.Sleep((int)Math.Max(10, Math.Min(250, wait * 1000)));
+                if (aborted()) return false;
+            }
+        }
+
+        // a connection was reset, refused or throttled (429, 503): refused = true. one that timed out may
+        // just as well be this pc's line, so it only gets short pauses and never the blocked mark
+        public static void Failed(string key, bool refused)
+        {
+            lock (states)
+            {
+                var s = Get(key);
+                double now = Clock.Now;
+                if (now - s.LastFail > FailWindow) s.Fails = 0;
+                s.Fails++;
+                s.LastFail = now;
+                if (s.Fails < FailsToCool || now < s.CoolUntil) return;
+                double cool = s.Cool <= 0 ? 2 : Math.Min(MaxCool, s.Cool * 2);
+                s.Cool = refused ? cool : Math.Min(cool, Math.Max(s.Cool, SilentCool));
+                s.CoolUntil = now + s.Cool;
+                s.Tokens = 0;
+                s.Fails = 0;
+                Log.Write("server keeps failing connections: no new ones for " + Program.F1(s.Cool) + " s");
+                if (refused && s.Cool >= BlockedCool && !s.Blocked)
+                {
+                    s.Blocked = true;
+                    Log.Write("the server refuses every connection: it is blocking this address for now");
+                    Publish();
+                }
+            }
+        }
+
+        public static void Ok(string key)
+        {
+            lock (states)
+            {
+                var s = Get(key);
+                s.Fails = 0;
+                s.Cool = 0;
+                if (!s.Blocked) return;
+                s.Blocked = false;
+                Log.Write("the server answers again");
+                Publish();
+            }
+        }
+
+        // every 250 ms: a block nobody has tried for a while may be over, so the mark goes
+        public static void Sweep(double now)
+        {
+            lock (states)
+            {
+                bool changed = false;
+                foreach (var s in states.Values)
+                    if (s.Blocked && now - s.LastFail > BlockedFor) { s.Blocked = false; changed = true; }
+                if (changed) Publish();
+            }
+        }
+
+        // under lock
+        static void Publish()
+        {
+            bool any = false;
+            foreach (var s in states.Values) any |= s.Blocked;
+            Program.MarkBlocked(any);
+        }
+
+        // a place among the requests in flight to this server; false when `stopped` turns true meanwhile
+        public static bool Enter(string key, Func<bool> stopped)
+        {
+            while (true)
+            {
+                lock (states)
+                {
+                    var s = Get(key);
+                    if (s.Busy < Program.Opt.Connections) { s.Busy++; return true; }
+                }
+                if (stopped()) return false;
+                Thread.Sleep(20);
+                if (stopped()) return false;
+            }
+        }
+
+        public static void Leave(string key)
+        {
+            lock (states)
+            {
+                var s = Get(key);
+                if (s.Busy > 0) s.Busy--;
+            }
+        }
+
+        // pausing, or failed within the last 5 s: adding connections would only add to the load
+        public static bool Troubled(string key)
+        {
+            lock (states)
+            {
+                var s = Get(key);
+                double now = Clock.Now;
+                return now < s.CoolUntil || now - s.LastFail < 5;
+            }
+        }
+    }
+
+    // upstream requests of every kind, to all servers together. a cdn that gets some 300 requests
+    // within a minute from one address resets every connection and refuses new ones for a quarter of an
+    // hour, on kept-alive connections just the same (4 MB pieces from a fast cdn did that whenever the
+    // player read a gigabyte or more in one go). so at most `Burst` at once and `Rate` a second after
+    // that, 150 in any minute. playback needs a fraction of it, and a full-speed read still gets
+    // `Rate` pieces a second
+    static class RequestGate
+    {
+        const double Burst = 30, Rate = 2;
+        static readonly object sync = new object();
+        static double tokens = Burst, at = Clock.Now;
+
+        // waits for a slot; false when `aborted` turns true meanwhile
+        public static bool Acquire(Func<bool> aborted)
+        {
+            while (true)
+            {
+                double wait;
+                lock (sync)
+                {
+                    double now = Clock.Now;
+                    tokens = Math.Min(Burst, tokens + (now - at) * Rate);
+                    at = now;
+                    if (tokens >= 1) { tokens -= 1; return true; }
+                    wait = (1 - tokens) / Rate;
+                }
+                if (aborted()) return false;
+                Thread.Sleep((int)Math.Max(10, Math.Min(250, wait * 1000)));
+                if (aborted()) return false;
+            }
+        }
+    }
+
+    // one http/1.1 request, on a kept-alive connection from ConnPool or a new one (HttpWebRequest's own
+    // pool can sit on a reset for seconds). Abort() works from any thread: it closes the socket
     sealed class Upstream
     {
         const int TimeoutMs = 15000;
@@ -195,6 +454,7 @@ namespace StremioMpvRelay
         static volatile bool tls13Off;
         [ThreadStatic] static bool certRejected;
 
+        readonly object gate = new object();
         volatile Socket sock;
         volatile bool aborted;
         Stream stream;
@@ -202,21 +462,102 @@ namespace StremioMpvRelay
         int bufPos, bufLen;
         long left;
         long chunkLeft;
-        bool chunked, chunkSeen, eof;
-        string location;
+        bool chunked, chunkSeen, eof, keepAlive, gotBytes;
+        string location, poolKey, slotKey;
 
+        // true when whoever wanted this request is gone: a wait for a slot ends then
+        public Func<bool> Gone;
         public int Status;
         public Uri Url;
         public long ContentLength;
         public string ContentType, ContentRange, AcceptRanges;
         public double RetryAfter;
+        // new tcp connections made (reused ones don't count); waiting in RequestGate or HostGate, and
+        // when that last ended
+        public int Fresh;
+        public volatile bool InGate;
+        public double GatePassed = -1;
 
         public void Abort()
         {
-            aborted = true;
-            Socket s = sock;
+            Socket s;
+            lock (gate) { aborted = true; s = sock; }
             if (s != null) { try { s.Close(); } catch (Exception) { } }
+            DropSlot();
         }
+
+        bool Stopped()
+        {
+            if (aborted) return true;
+            Func<bool> gone = Gone;
+            return gone != null && gone();
+        }
+
+        // this request's place among those in flight to the server. it ends with Abort or Release
+        bool TakeSlot(string key)
+        {
+            lock (gate) { if (slotKey == key) return true; }
+            DropSlot();
+            if (!HostGate.Enter(key, Stopped)) return false;
+            lock (gate)
+            {
+                if (!aborted) { slotKey = key; return true; }
+            }
+            HostGate.Leave(key);
+            return false;
+        }
+
+        void DropSlot()
+        {
+            string k;
+            lock (gate) { k = slotKey; slotKey = null; }
+            if (k != null) HostGate.Leave(k);
+        }
+
+        // the whole body was read: the connection goes back to the pool. false when it can't be reused
+        public bool Release()
+        {
+            if (!keepAlive || poolKey == null || !BodyDone || bufPos != bufLen) return false;
+            var c = new IdleConn();
+            lock (gate)
+            {
+                if (aborted || sock == null) return false;
+                c.Sock = sock;
+                c.Stream = stream;
+                sock = null;
+                stream = null;
+                aborted = true;
+            }
+            ConnPool.Put(poolKey, c);
+            DropSlot();
+            return true;
+        }
+
+        // reads the little that is left of the body and releases the connection: cheaper than a new one
+        public bool DrainAndRelease(byte[] tmp, long maxBytes, double seconds)
+        {
+            if (!keepAlive || poolKey == null || chunked || eof || left <= 0 || left > maxBytes || aborted) return false;
+            try
+            {
+                Socket s = sock;
+                if (s == null) return false;
+                double until = Clock.Now + seconds;
+                s.ReceiveTimeout = (int)(seconds * 1000);
+                while (left > 0)
+                {
+                    if (aborted || Clock.Now > until) return false;
+                    if (Read(tmp, 0, tmp.Length) <= 0) return false;
+                }
+                s.ReceiveTimeout = TimeoutMs;
+            }
+            catch (Exception) { return false; }
+            return Release();
+        }
+
+        public bool BodyDone { get { return eof || (!chunked && left == 0); } }
+
+        // body bytes still to come, -1 when unknown
+        public long Remaining { get { return chunked ? -1 : left; } }
 
         // sends the request and reads the response head, following up to 10 redirects. statuses from 300
         // up (other than redirects) throw UpstreamError
@@ -243,7 +584,6 @@ namespace StremioMpvRelay
 
         void Exchange(Uri url, long from, long to, string ua)
         {
-            Connect(url);
             var sb = new StringBuilder();
             sb.Append("GET ").Append(url.PathAndQuery).Append(" HTTP/1.1\r\nHost: ");
             sb.Append(url.HostNameType == UriHostNameType.IPv6 ? "[" + url.DnsSafeHost + "]" : url.IdnHost);
@@ -252,16 +592,83 @@ namespace StremioMpvRelay
             if (from >= 0 && to >= 0) sb.Append("Range: bytes=").Append(from.ToString(CultureInfo.InvariantCulture)).Append('-').Append(to.ToString(CultureInfo.InvariantCulture)).Append("\r\n");
             else if (from >= 0) sb.Append("Range: bytes=").Append(from.ToString(CultureInfo.InvariantCulture)).Append("-\r\n");
             else if (to > 0) sb.Append("Range: bytes=-").Append(to.ToString(CultureInfo.InvariantCulture)).Append("\r\n");
-            sb.Append("Accept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n");
+            sb.Append("Accept: */*\r\nAccept-Encoding: identity\r\n\r\n");
             byte[] req = Encoding.ASCII.GetBytes(sb.ToString());
+            string key = ConnPool.Key(url);
+            poolKey = null;
+            InGate = true;
+            bool go;
+            try { go = RequestGate.Acquire(Stopped) && TakeSlot(key); }
+            finally { InGate = false; }
+            if (!go) throw new RelayError("aborted");
+            GatePassed = Clock.Now;
+            bool sent = false;
+            IdleConn idle = ConnPool.Take(key);
+            if (idle != null)
+            {
+                Adopt(idle);
+                try
+                {
+                    Request(req);
+                    sent = true;
+                }
+                catch (Exception)
+                {
+                    // the server closed it while it sat idle: a new connection, not a failure (a get can be repeated)
+                    if (aborted || gotBytes) throw;
+                }
+            }
+            if (!sent)
+            {
+                try
+                {
+                    Connect(url, key);
+                    Request(req);
+                }
+                catch (Exception e)
+                {
+                    if (!aborted && !Program.IsOffline(e)) HostGate.Failed(key, Program.IsRefusal(e));
+                    throw;
+                }
+            }
+            poolKey = key;
+            if (Status == 429 || Status == 503) HostGate.Failed(key, true);
+            else HostGate.Ok(key);
+        }
+
+        void Request(byte[] req)
+        {
+            gotBytes = false;
             stream.Write(req, 0, req.Length);
             stream.Flush();
             do ReadHead(); while (Status >= 100 && Status < 200);
         }
 
-        void Connect(Uri url)
+        void Adopt(IdleConn c)
         {
             Disconnect();
+            lock (gate)
+            {
+                if (aborted)
+                {
+                    try { c.Sock.Close(); } catch (Exception) { }
+                    throw new RelayError("aborted");
+                }
+                sock = c.Sock;
+                stream = c.Stream;
+            }
+        }
+
+        void Connect(Uri url, string key)
+        {
+            Disconnect();
+            InGate = true;
+            bool open;
+            try { open = HostGate.Acquire(key, Stopped); }
+            finally { InGate = false; }
+            if (!open) throw new RelayError("aborted");
+            GatePassed = Clock.Now;
+            Fresh++;
             string host = url.DnsSafeHost;
             IPAddress ip;
             IPAddress[] addrs = IPAddress.TryParse(host, out ip) ? new[] { ip } : Dns.GetHostAddresses(url.IdnHost);
@@ -269,8 +676,11 @@ namespace StremioMpvRelay
             for (int i = 0; ; i++)
             {
                 var s = new Socket(addrs[i].AddressFamily, SocketType.Stream, ProtocolType.Tcp);
-                sock = s;
-                if (aborted) { s.Close(); throw new RelayError("aborted"); }
+                lock (gate)
+                {
+                    if (aborted) { s.Close(); throw new RelayError("aborted"); }
+                    sock = s;
+                }
                 try
                 {
                     IAsyncResult ar = s.BeginConnect(addrs[i], url.Port, null, null);
@@ -311,8 +721,8 @@ namespace StremioMpvRelay
 
         void Disconnect()
         {
-            Socket s = sock;
-            sock = null;
+            Socket s;
+            lock (gate) { s = sock; sock = null; }
             if (s != null) { try { s.Close(); } catch (Exception) { } }
             stream = null;
             bufPos = bufLen = 0;
@@ -333,6 +743,7 @@ namespace StremioMpvRelay
                 int n = stream.Read(buf, bufLen, buf.Length - bufLen);
                 if (n <= 0) throw new RelayError("connection closed before the response");
                 bufLen += n;
+                gotBytes = true;
             }
             string[] lines = Encoding.GetEncoding(28591).GetString(buf, 0, end).Split(new[] { "\r\n" }, StringSplitOptions.None);
             bufPos = end + 4;
@@ -344,6 +755,7 @@ namespace StremioMpvRelay
             ContentType = ContentRange = AcceptRanges = location = null;
             RetryAfter = 0;
             chunked = false;
+            keepAlive = first[0] == "HTTP/1.1";
             for (int i = 1; i < lines.Length; i++)
             {
                 int c = lines[i].IndexOf(':');
@@ -360,9 +772,15 @@ namespace StremioMpvRelay
                     case "location": location = value; break;
                     case "retry-after": if (int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out secs)) RetryAfter = secs; break;
                     case "transfer-encoding": chunked = value.IndexOf("chunked", StringComparison.OrdinalIgnoreCase) >= 0; break;
+                    case "connection":
+                        if (value.IndexOf("close", StringComparison.OrdinalIgnoreCase) >= 0) keepAlive = false;
+                        else if (value.IndexOf("keep-alive", StringComparison.OrdinalIgnoreCase) >= 0) keepAlive = true;
+                        break;
                 }
             }
             if (chunked) ContentLength = -1;
+            // a body that ends when the connection does leaves nothing to reuse
+            else if (ContentLength < 0) keepAlive = false;
             left = ContentLength;
             chunkLeft = 0;
             chunkSeen = eof = false;
@@ -478,6 +896,8 @@ namespace StremioMpvRelay
         public string ContentType = "application/octet-stream";
         public bool Ranges = true;
         public double LastUsed;
+        // where the last request that was sent whole ended: one that starts there is the same reader going on
+        public long NextOffset = -1;
         double connRate, best, bestAt, ttfb;
 
         public UrlInfo(string key, Uri original) { Key = key; Original = original; }
@@ -573,6 +993,16 @@ namespace StremioMpvRelay
             Started = now; FirstByte = -1; LastData = now; Bytes = 0; samples = 0;
         }
 
+        // when its request went out: a wait for a request or connection slot isn't the server's time
+        public double Since
+        {
+            get
+            {
+                Upstream up = Up;
+                return up != null && up.GatePassed > Started ? up.GatePassed : Started;
+            }
+        }
+
         public void Sample(double now)
         {
             sampleT[samples % sampleT.Length] = now;
@@ -600,34 +1030,47 @@ namespace StremioMpvRelay
     {
         const int MinPiece = 256 * 1024;
         const int FirstPiece = 512 * 1024;
-        const double PieceSeconds = 2.0;
+        // with 4 connections that is 4 requests every 3 s, under RequestGate's rate with room for retries
+        const double PieceSeconds = 3.0;
+        const double MinTiming = 0.05;
         const int MaxHedges = 3;
+        // the player reads a few KB and closes on every jump of a badly interleaved file; parallel
+        // pieces for those only open connections that get aborted, and a cdn resets them all after a
+        // few hundred a minute. so one piece until the client has really read this much
+        const long RampBytes = 256 * 1024;
+        // a connection dropped with this little left reads it to the end and goes back to the pool
+        const long DrainBytes = 1024 * 1024;
+        const double DrainSeconds = 2.0;
 
         readonly object sync = new object();
+        volatile bool ramped;
         readonly UrlInfo info;
         readonly long first, last;
         readonly string userAgent;
-        readonly int window, maxInFlight, maxPiece;
+        readonly int window, maxPiece;
         readonly List<Piece> pieces = new List<Piece>();
         readonly ManualResetEvent stop = new ManualResetEvent(false);
         long next;
         bool cancelled;
         string failure;
-        public int Connections, Hedged, Retries;
+        // Requests: upstream requests; Fresh: the new tcp connections among them (the rest reused one)
+        public int Requests, Fresh, Hedged, Retries;
         // what the cdn delivers per connection while sending, unlike the player's pace when its cache is full
         double rateSum;
         int rateN;
         public double PerConnection { get { lock (sync) return rateN > 0 ? rateSum / rateN : 0; } }
 
-        // pre: the resolve request, already open at `first`, serves the first piece
-        public Session(UrlInfo info, long first, long last, string userAgent, Upstream pre, long preLast)
+        // pre: the resolve request, already open at `first`, serves the first piece.
+        // sequential: this request goes on where the last one ended (a player that asks a piece at a
+        // time), so it isn't a short read and needs no small first piece
+        public Session(UrlInfo info, long first, long last, string userAgent, Upstream pre, long preLast, bool sequential)
         {
+            ramped = sequential;
             this.info = info;
             this.first = first;
             this.last = last;
             this.userAgent = userAgent;
             window = Program.Opt.Connections;
-            maxInFlight = 2 * window;
             maxPiece = Program.PiecePool.Size;
             next = first;
             if (pre != null)
@@ -678,6 +1121,14 @@ namespace StremioMpvRelay
                     }
                     Program.SendAll(client, head.Buf, off, count);
                     sent += count;
+                    if (!ramped && sent - first >= RampBytes)
+                    {
+                        lock (sync)
+                        {
+                            ramped = true;
+                            Schedule();
+                        }
+                    }
                     if (sent > head.End)
                     {
                         lock (sync)
@@ -724,25 +1175,34 @@ namespace StremioMpvRelay
             Monitor.PulseAll(sync);
         }
 
-        // under lock
+        // under lock. a connection still receiving with little left isn't closed: its thread reads the rest
+        // and puts it back in the pool, so the player's next jump doesn't cost a new one
         static void AbortAttempt(Attempt a)
         {
             if (a.Aborted) return;
             a.Aborted = true;
-            if (a.Up != null) a.Up.Abort();
+            Upstream up = a.Up;
+            if (up == null) return;
+            long rest = up.Remaining;
+            if (a.FirstByte >= 0 && !a.Waiting && Clock.Now - a.LastData < 0.5 && rest > 0 && rest <= DrainBytes) return;
+            up.Abort();
         }
 
-        // under lock: keeps up to `window` pieces between what the client is sent and what is fetched
+        // under lock: keeps up to `window` pieces between what the client is sent and what is fetched. until
+        // the client has really read something, one small piece: a player that reads a few KB and jumps
+        // away then costs one short request that ends and keeps its connection
         void Schedule()
         {
-            while (!cancelled && pieces.Count < window && next <= last)
+            while (!cancelled && pieces.Count < (ramped ? window : 1) && next <= last)
             {
-                var p = NewPiece(next, Math.Min(last - next + 1, PieceSize()));
+                long size = PieceSize();
+                if (!ramped) size = Math.Min(size, RampBytes);
+                var p = NewPiece(next, Math.Min(last - next + 1, size));
                 Start(p, false, null);
             }
         }
 
-        // pieces last about 2 s on one connection, so the client gets them in order at the combined speed
+        // pieces last about 3 s on one connection, so the client gets them in order at the combined speed
         long PieceSize()
         {
             double r = info.ConnRate;
@@ -786,6 +1246,7 @@ namespace StremioMpvRelay
                 {
                     Upstream up;
                     long from, to;
+                    bool own, clean = false;
                     lock (sync)
                     {
                         up = a.PreOpened ? a.Up : null;
@@ -798,22 +1259,27 @@ namespace StremioMpvRelay
                         from = a.Pos;
                         to = p.End;
                     }
+                    own = up == null;
+                    if (own)
+                    {
+                        up = new Upstream();
+                        lock (sync)
+                        {
+                            if (cancelled || a.Aborted) return;
+                            a.Up = up;
+                            a.Target = info.Target;
+                            Requests++;
+                        }
+                    }
                     try
                     {
-                        if (up == null)
+                        if (own)
                         {
-                            Uri target = info.Target;
-                            up = new Upstream();
-                            lock (sync)
-                            {
-                                if (cancelled || a.Aborted) return;
-                                a.Up = up;
-                                a.Target = target;
-                                Connections++;
-                            }
+                            Uri target = a.Target;
                             double t0 = Clock.Now;
                             up.Open(target, from, to, userAgent);
-                            info.AddTtfb(Clock.Now - t0);
+                            // the time to the first byte, not counting a wait for a new connection's slot
+                            info.AddTtfb(Clock.Now - Math.Max(t0, up.GatePassed));
                             info.Redirected(target, up.Url);
                             long ca, cb, size;
                             if (up.Status != 206) throw new RelayError("status " + up.Status + " to a range request");
@@ -830,18 +1296,22 @@ namespace StremioMpvRelay
                             bool more;
                             lock (sync) more = Commit(a, tmp, n);
                             pos += n;
-                            if (!more) return;
+                            if (!more) { clean = true; return; }
                         }
+                        clean = true;
                         if (to < p.End) continue;
                         return;
                     }
                     catch (Exception e)
                     {
+                        // a server that resets connections mid-transfer may be about to block this address
+                        if (up.Status != 0 && !a.Aborted && Program.IsDrop(e) && !Program.IsOffline(e)) HostGate.Failed(ConnPool.Key(up.Url), true);
                         if (!Failed(a, e)) return;
                     }
                     finally
                     {
-                        up.Abort();
+                        if (own) lock (sync) Fresh += up.Fresh;
+                        if (!clean || !(up.Release() || up.DrainAndRelease(tmp, DrainBytes, DrainSeconds))) up.Abort();
                     }
                 }
             }
@@ -881,10 +1351,15 @@ namespace StremioMpvRelay
             if (p.Filled == p.Length)
             {
                 p.Done = true;
-                if (now - a.Started > 0.05) info.AddConnRate(a.Bytes / (now - a.Started));
-                if (a.Bytes >= 256 * 1024 && now - a.FirstByte > 0.05)
+                // measured from the request, or waiting for a slot would shrink the next pieces
+                double since = a.Since;
+                // a piece that took under 50 ms is too short to time, but it ran at least this fast. without
+                // it the pieces from a very fast server never grew, and RequestGate held them to 1 MB/s
+                double connRate = a.Bytes / Math.Max(now - since, MinTiming);
+                if (now - since > MinTiming || connRate > info.ConnRate) info.AddConnRate(connRate);
+                if (a.Bytes >= 256 * 1024) info.OfferRate(now, a.Bytes / Math.Max(now - a.FirstByte, MinTiming));
+                if (a.Bytes >= 256 * 1024 && now - a.FirstByte > MinTiming)
                 {
-                    info.OfferRate(now, a.Bytes / (now - a.FirstByte));
                     rateSum += a.Bytes / (now - a.FirstByte);
                     rateN++;
                 }
@@ -945,7 +1420,8 @@ namespace StremioMpvRelay
                     return false;
                 }
                 delay = reresolve && p.FailCount == 0 ? 0 : Program.Backoff(p.FailCount);
-                if (ue != null && ue.RetryAfter > delay) delay = Math.Min(5.0, ue.RetryAfter);
+                // the server's own "come back in n seconds" (429, 503) is kept, within reason
+                if (ue != null && ue.RetryAfter > delay) delay = Math.Min(30.0, ue.RetryAfter);
                 p.FailCount++;
                 Retries++;
                 a.Waiting = true;
@@ -982,14 +1458,17 @@ namespace StremioMpvRelay
                         if (a.FirstByte >= 0 && now - a.FirstByte >= 1.0)
                         {
                             info.OfferRate(now, a.Rate(now, 1.5));
-                            sum += a.Bytes / (now - a.Started);
+                            sum += a.Bytes / (now - a.Since);
                             n++;
                         }
                     }
                 }
                 if (n > 0) info.SeedConnRate(sum / n);
                 double best = info.Best(now);
-                for (int i = 0; i < pieces.Count && live < maxInFlight; i++)
+                // a server that is failing connections gets no extra ones: retries only
+                bool troubled = HostGate.Troubled(ConnPool.Key(info.Target));
+                int room = ramped ? window : Math.Min(2, window);
+                for (int i = 0; i < pieces.Count; i++)
                 {
                     var p = pieces[i];
                     if (p.Done) continue;
@@ -999,10 +1478,19 @@ namespace StremioMpvRelay
                         if (!a.Aborted) { only = a; count++; }
                     // its connection ended without finishing it (shouldn't happen): start another
                     if (count == 0) { Start(p, false, null); live++; continue; }
-                    if (count != 1 || only.Waiting || p.Hedges >= MaxHedges) continue;
+                    if (count != 1 || only.Waiting || p.Hedges >= MaxHedges || troubled) continue;
                     string why = SlowReason(p, only, now, best);
                     if (why == null) continue;
-                    Log.Write("piece " + p.Span + ": " + why + ", adding a connection");
+                    // with every place for a connection taken, the new one takes the slow one's: the
+                    // server never sees more than `window` at once
+                    if (live >= room)
+                    {
+                        Log.Write("piece " + p.Span + ": " + why + ", replacing the connection");
+                        only.Aborted = true;
+                        if (only.Up != null) only.Up.Abort();
+                        live--;
+                    }
+                    else Log.Write("piece " + p.Span + ": " + why + ", adding a connection");
                     Start(p, true, null);
                     live++;
                 }
@@ -1012,26 +1500,36 @@ namespace StremioMpvRelay
 
         string SlowReason(Piece p, Attempt a, double now, double best)
         {
+            Upstream up = a.Up;
+            // waiting for a new connection's slot isn't the server being slow
+            if (up != null && up.InGate) return null;
             if (a.FirstByte < 0)
             {
+                double since = up != null ? Math.Max(a.Started, up.GatePassed) : a.Started;
                 double limit = Math.Max(2.0, 3 * info.Ttfb);
-                return now - a.Started >= limit ? "no data for " + Program.F1(now - a.Started) + " s after the request" : null;
+                return now - since >= limit ? "no data for " + Program.F1(now - since) + " s after the request" : null;
             }
-            if (now - a.LastData >= 2.0) return "no data for " + Program.F1(now - a.LastData) + " s";
-            if (now - a.FirstByte < 1.5) return null;
-            double rate = a.Rate(now, 1.5);
-            // compare with connections running right now (a shared line slows all of them alike);
-            // with none, with the best recent one
+            // compare with connections running right now (a shared line slows all of them alike). when they
+            // are all stuck or crawling together it's the server or the line, and more connections only add
+            // load: the best recent rate counts only when no other connection runs
             double reference = 0;
+            int others = 0;
+            bool othersFlow = false;
             foreach (var q in pieces)
             {
                 foreach (var o in q.Active)
                 {
-                    if (o != a && !o.Aborted && !o.Waiting && o.FirstByte >= 0 && now - o.FirstByte >= 1.0)
-                        reference = Math.Max(reference, o.Rate(now, 1.5));
+                    if (o == a || o.Aborted || o.Waiting || o.FirstByte < 0 || now - o.FirstByte < 1.0) continue;
+                    others++;
+                    reference = Math.Max(reference, o.Rate(now, 1.5));
+                    if (now - o.LastData < 1.0) othersFlow = true;
                 }
             }
-            if (reference <= 0) reference = best;
+            if (now - a.LastData >= 2.0)
+                return others > 0 && !othersFlow ? null : "no data for " + Program.F1(now - a.LastData) + " s";
+            if (now - a.FirstByte < 1.5) return null;
+            double rate = a.Rate(now, 1.5);
+            if (reference <= 0 && others == 0) reference = best;
             if (reference <= 0 || rate >= reference / 3) return null;
             if (p.End - a.Pos + 1 <= rate) return null;    // done within a second anyway
             return "slow at " + Program.Speed(rate) + " (best " + Program.Speed(reference) + ")";
@@ -1199,6 +1697,8 @@ namespace StremioMpvRelay
                 lock (sessions) list = sessions.ToArray();
                 double now = Clock.Now;
                 foreach (var s in list) s.Tick(now);
+                ConnPool.Sweep(now);
+                HostGate.Sweep(now);
                 if (list.Length > 0) { lastSession = now; trimmed = false; }
                 else if (!trimmed && now - lastSession > 60)
                 {
@@ -1226,7 +1726,7 @@ namespace StremioMpvRelay
             Touch();
             double t0 = Clock.Now;
             string method = null, rangeText = "none", outcome = "complete", what = "";
-            int status = 0, conns = 0, hedged = 0, retries = 0;
+            int status = 0, conns = 0, fresh = 0, hedged = 0, retries = 0;
             double perConn = 0;
             long sent = 0;
             bool abortive = false;
@@ -1260,7 +1760,7 @@ namespace StremioMpvRelay
                     else if (kind == 2) to = 0;
                     int resolveStatus;
                     string error;
-                    info = Resolve(url, from, to, rq.UserAgent, s, ref conns, ref retries, out pre, out preFirst, out preLast, out resolveStatus, out error);
+                    info = Resolve(url, from, to, rq.UserAgent, s, ref conns, ref fresh, ref retries, out pre, out preFirst, out preLast, out resolveStatus, out error);
                     if (info == null)
                     {
                         status = resolveStatus;
@@ -1272,7 +1772,7 @@ namespace StremioMpvRelay
                 if (!info.Ranges)
                 {
                     what = ", pass-through";
-                    sent = PassThrough(s, head, info, kind, ra, rb, rq.UserAgent, ref pre, ref status, ref conns);
+                    sent = PassThrough(s, head, info, kind, ra, rb, rq.UserAgent, ref pre, ref status, ref conns, ref fresh);
                     return;
                 }
 
@@ -1298,12 +1798,16 @@ namespace StremioMpvRelay
                 if (head || size == 0) return;
 
                 if (pre != null && preFirst != S) { pre.Abort(); pre = null; }
-                var session = new Session(info, S, E, rq.UserAgent, pre, preLast);
+                bool sequential;
+                lock (info.Sync) sequential = pre == null && info.NextOffset == S;
+                var session = new Session(info, S, E, rq.UserAgent, pre, preLast, sequential);
                 pre = null;
                 lock (sessions) sessions.Add(session);
                 try { sent = session.Send(s); }
                 finally { lock (sessions) sessions.Remove(session); }
-                conns += session.Connections;
+                if (sent == E - S + 1) lock (info.Sync) info.NextOffset = E + 1;
+                conns += session.Requests;
+                fresh += session.Fresh;
                 hedged = session.Hedged;
                 retries += session.Retries;
                 perConn = session.PerConnection;
@@ -1325,7 +1829,7 @@ namespace StremioMpvRelay
                 if (method != null && outcome != null)
                 {
                     Log.Write(method + " " + rangeText + " -> " + status + what + ", sent " + sent.ToString(Inv) + " in " + F2(dur) + " s (" +
-                        (sent / 1048576.0 / Math.Max(dur, 0.001)).ToString("0.00", Inv) + " MB/s), connections " + conns + ", hedged " + hedged +
+                        (sent / 1048576.0 / Math.Max(dur, 0.001)).ToString("0.00", Inv) + " MB/s), requests " + conns + ", connections " + fresh + ", hedged " + hedged +
                         ", retries " + retries + (perConn > 0 ? ", cdn " + (perConn / 1048576.0).ToString("0.0", Inv) + " MB/s per connection" : "") +
                         ": " + outcome);
                 }
@@ -1540,7 +2044,7 @@ namespace StremioMpvRelay
 
         // first request for a link: follows redirects and learns the size, type and range support. the
         // response stays open so its body can serve the start of the client's range
-        static UrlInfo Resolve(Uri url, long from, long to, string ua, Socket client, ref int conns, ref int retries,
+        static UrlInfo Resolve(Uri url, long from, long to, string ua, Socket client, ref int conns, ref int fresh, ref int retries,
             out Upstream up, out long first, out long last, out int status, out string error)
         {
             up = null;
@@ -1552,6 +2056,9 @@ namespace StremioMpvRelay
             while (true)
             {
                 var u = new Upstream();
+                // a player that gave up (it does after 15 s without an answer) leaves nothing waiting for a
+                // blocked server's next slot
+                u.Gone = () => ClientGone(client);
                 conns++;
                 string label;
                 double delay;
@@ -1599,7 +2106,7 @@ namespace StremioMpvRelay
                         Log.Write("resolve: " + label);
                         return null;
                     }
-                    delay = Math.Max(Backoff(fails), Math.Min(5.0, e.RetryAfter));
+                    delay = Math.Max(Backoff(fails), Math.Min(30.0, e.RetryAfter));
                 }
                 catch (Exception e)
                 {
@@ -1607,6 +2114,7 @@ namespace StremioMpvRelay
                     label = Describe(e);
                     delay = Backoff(fails);
                 }
+                finally { fresh += u.Fresh; }
                 fails++;
                 if (Clock.Now - start + delay > 60 || ClientGone(client))
                 {
@@ -1631,7 +2139,7 @@ namespace StremioMpvRelay
 
         // the server can't do ranges: one plain stream, with the client's range passed on as is
         static long PassThrough(Socket s, bool head, UrlInfo info, int kind, long ra, long rb, string ua,
-            ref Upstream up, ref int status, ref int conns)
+            ref Upstream up, ref int status, ref int conns, ref int fresh)
         {
             if (up == null)
             {
@@ -1649,6 +2157,7 @@ namespace StremioMpvRelay
                     Reply(s, status, e.Status == 416 && e.ContentRange != null ? "Content-Range: " + CleanHeader(e.ContentRange) + "\r\n" : null);
                     return 0;
                 }
+                finally { fresh += up.Fresh; }
             }
             status = up.Status;
             var h = new StringBuilder();
@@ -1739,6 +2248,44 @@ namespace StremioMpvRelay
             return e.GetType().Name;
         }
 
+        // the server dropped the connection (reset, refused, closed early), unlike a timeout or our own abort
+        public static bool IsDrop(Exception e)
+        {
+            if (e is RelayError) return e.Message == "early end of data" || e.Message == "connection closed before the response";
+            var se = e as SocketException ?? e.InnerException as SocketException;
+            if (se == null) return false;
+            return se.SocketErrorCode == SocketError.ConnectionReset || se.SocketErrorCode == SocketError.ConnectionAborted ||
+                   se.SocketErrorCode == SocketError.ConnectionRefused;
+        }
+
+        // this pc has no network, or can't look the name up: it says nothing about the server, and the retry
+        // that finds the network back must not have to wait for a pause
+        public static bool IsOffline(Exception e)
+        {
+            var se = e as SocketException ?? e.InnerException as SocketException;
+            if (se == null) return false;
+            switch (se.SocketErrorCode)
+            {
+                case SocketError.HostNotFound:
+                case SocketError.TryAgain:
+                case SocketError.NoRecovery:
+                case SocketError.NoData:
+                case SocketError.NetworkDown:
+                case SocketError.NetworkUnreachable:
+                case SocketError.HostUnreachable:
+                case SocketError.AddressNotAvailable:
+                    return true;
+            }
+            // wi-fi going away also resets the connections that were open
+            return !System.Net.NetworkInformation.NetworkInterface.GetIsNetworkAvailable();
+        }
+
+        // the server itself turned the connection down, unlike one that got no answer
+        public static bool IsRefusal(Exception e)
+        {
+            return IsDrop(e) || e is UpstreamError || (e is RelayError && e.Message == "tls handshake failed");
+        }
+
         public static string F1(double v) { return v.ToString("0.0", Inv); }
 
         static string F2(double v) { return v.ToString("0.00", Inv); }
@@ -1768,10 +2315,25 @@ namespace StremioMpvRelay
             File.WriteAllText(tmp, readyText, new UTF8Encoding(false));
             // replace-existing + write-through: readers see the old file or the whole new one
             if (!MoveFileEx(tmp, readyPath, 1 | 8)) throw new Win32Exception(Marshal.GetLastWin32Error());
+            MarkBlocked(false);
+        }
+
+        // <ready file>.blocked exists while a server refuses this address, so the player's script can say so
+        public static void MarkBlocked(bool on)
+        {
+            try
+            {
+                if (readyPath == null) return;
+                string p = readyPath + ".blocked";
+                if (on) File.WriteAllText(p, "1");
+                else if (File.Exists(p)) File.Delete(p);
+            }
+            catch (Exception) { }
         }
 
         static void DeleteReadyFile()
         {
+            MarkBlocked(false);
             try
             {
                 if (readyPath != null && File.Exists(readyPath) && File.ReadAllText(readyPath) == readyText) File.Delete(readyPath);

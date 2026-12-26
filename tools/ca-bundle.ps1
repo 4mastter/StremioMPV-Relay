@@ -1,6 +1,6 @@
-# helpers for https in the patched player (dot-source it). install.ps1 uses them, and so do the tests.
+# helpers for https in stremio's player (dot-source it). both installers use them, and so do the tests.
 #
-# the newer libmpv opens network streams with ffmpeg (curl-enabled=no in mpv.conf), and ffmpeg's tls
+# libmpv opens network streams with ffmpeg (in the newer one, because of curl-enabled=no in mpv.conf), and ffmpeg's tls
 # (openssl) checks certificates (tls-verify=yes) but can't read windows' certificate store. without a ca
 # file every https stream fails with "tls: error:0A000086" and stremio's spinner never stops. so we
 # export windows' trusted root certificates to a pem file and point tls-ca-file at it.
@@ -97,7 +97,7 @@ function Set-MpvCaFile {
         $result = 'added'
     } else {
         # an mpv.conf from before this fix: add the line with its reason at the end of the global part
-        $block = @('', '# https streams: windows'' trusted root certificates, exported by install.cmd (see tools\ca-bundle.ps1)', $want)
+        $block = @('', '# https streams: windows'' trusted root certificates, exported by the installer (see tools\ca-bundle.ps1)', $want)
         if ($end -lt $lines.Count) { $block = $block[1..2] + '' }
         $lines.InsertRange($end, [string[]]$block)
         $result = 'added'

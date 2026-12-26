@@ -42,6 +42,23 @@ jobs:
           Import-Module PSScriptAnalyzer -RequiredVersion $env:PSSA_VERSION
           .\tests\lint.ps1 -RequireAnalyzer
 
+  quick-setup:
+    name: Quick setup on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install and restore against fake Stremio folders
+        shell: powershell
+        run: .\tests\quick\run-quick-tests.ps1 -WorkDir "$env:RUNNER_TEMP\stremiompv-relay-tests"
+
   tests:
     name: Track script and network tests
     runs-on: windows-latest

@@ -3,15 +3,17 @@
 .SYNOPSIS
   Collects what's needed to debug a StremioMPV Relay install, without stream links or your user name.
 .DESCRIPTION
-  Read-only: it changes nothing. It prints a report and saves it to a text file you can attach to a
-  GitHub issue. It collects the Windows build, Stremio's version and file signatures, state.json, the
-  installed libmpv hash against the pinned one, the names of the config files, mpv.conf without comments
-  and, if the patched player is running, a few player properties and a reduced track list.
+  Read-only: it changes nothing. (It starts relay.exe for a moment, to see that it runs.) It prints a report and saves it to a text file you can attach to a
+  GitHub issue. It collects which setup is installed (quick or full), the Windows build, Stremio's version
+  and file signatures, state.json, the installed libmpv hash against the pinned one, the names of the
+  config files, mpv.conf without comments and, if the player is running, a few player properties and a reduced track list.
   Every URL becomes <url host=...> and your Windows user name becomes <user>. The playback log is never read.
 .PARAMETER StremioDir  Stremio install folder (default: same lookup as install.ps1)
 .PARAMETER WorkDir     Build folder (default: %USERPROFILE%\stremio-mpv-build)
 .PARAMETER OutFile     Where to save the report (default: stremio-mpv-diagnose.txt on your Desktop)
 .PARAMETER Pipe        mpv IPC pipe name (default: stremio-mpv)
+.PARAMETER ConfigDir   The player's config folder (default: %APPDATA%\stremio-mpv)
+.PARAMETER SettingsDir Stremio's settings folder (default: %APPDATA%\Stremio)
 .EXAMPLE
   powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\diagnose.ps1
 #>
@@ -19,11 +21,14 @@ param(
     [string]$StremioDir,
     [string]$WorkDir = "$env:USERPROFILE\stremio-mpv-build",
     [string]$OutFile,
-    [string]$Pipe = 'stremio-mpv'
+    [string]$Pipe = 'stremio-mpv',
+    [string]$ConfigDir = (Join-Path $env:APPDATA 'stremio-mpv'),
+    [string]$SettingsDir = (Join-Path $env:APPDATA 'Stremio')
 )
 $ErrorActionPreference = 'Stop'
 $Repo = Split-Path -Parent $PSScriptRoot
-$ConfigDir = Join-Path $env:APPDATA 'stremio-mpv'
+. (Join-Path $PSScriptRoot 'player-config.ps1')
+. (Join-Path $PSScriptRoot 'quick-setup.ps1')
 $SystemTar = Join-Path $env:SystemRoot 'System32\tar.exe'
 $report = New-Object System.Collections.Generic.List[string]
 
@@ -32,7 +37,7 @@ function Section([string]$t) { $report.Add(''); $report.Add("== $t") }
 function Field([string]$k, $v) { $report.Add(('{0,-24} {1}' -f ($k + ':'), $v)) }
 function YesNo($b) { if ($b) { 'yes' } else { 'no' } }
 
-# urls (they can carry debrid keys) keep only their host; the windows user name goes too
+# urls (they can carry api keys) keep only their host; the windows user name goes too
 function Redact([string]$s) {
     if (-not $s) { return $s }
     $s = [regex]::Replace($s, '(?i)magnet:\?[^\s"''<>]*', '<magnet>')
@@ -72,19 +77,13 @@ function Signature([string]$path) {
     return "$($s.Status)"
 }
 
-function Test-Official([string]$path) {
-    if (-not (Test-Path -LiteralPath $path)) { return $false }
-    $s = Get-AuthenticodeSignature -LiteralPath $path
-    return ($s.Status -eq 'Valid' -and $s.SignerCertificate.Subject -like 'CN=Smart Code OOD*')
-}
-
 function Sha256([string]$path) {
     if (-not (Test-Path -LiteralPath $path)) { return $null }
     return (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLower()
 }
 
 # same text as the repo's copy, ignoring line endings. $ignore drops matching lines from the installed
-# copy first (install.cmd adds tls-ca-file to mpv.conf)
+# copy first (the installer adds tls-ca-file to mpv.conf)
 function Same-AsRepo([string]$installed, [string]$repoCopy, [string]$ignore) {
     if (-not (Test-Path -LiteralPath $installed)) { return 'missing' }
     if (-not (Test-Path -LiteralPath $repoCopy)) { return 'repo copy not found' }
@@ -105,11 +104,8 @@ function Run-Section([string]$name, [scriptblock]$body) {
     try { & $body } catch { Line "    error: $($_.Exception.Message)" }
 }
 
-if (-not $StremioDir) {
-    $reg = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{DD3870DA-AF3C-4C73-B010-72944AB610C6}_is1' -ErrorAction SilentlyContinue
-    $StremioDir = if ($reg -and $reg.InstallLocation) { $reg.InstallLocation } else { "$env:LOCALAPPDATA\Programs\Stremio" }
-}
-$StremioDir = $StremioDir.TrimEnd('\'); $WorkDir = $WorkDir.TrimEnd('\')
+if (-not $StremioDir) { $StremioDir = Get-StremioDir }
+$StremioDir = $StremioDir.TrimEnd('\'); $WorkDir = $WorkDir.TrimEnd('\'); $ConfigDir = $ConfigDir.TrimEnd('\'); $SettingsDir = $SettingsDir.TrimEnd('\')
 $exe = Join-Path $StremioDir 'stremio-shell-ng.exe'
 $dll = Join-Path $StremioDir 'libmpv-2.dll'
 $pin = $null
@@ -118,9 +114,29 @@ $state = $null
 $stateFile = Join-Path $WorkDir 'state.json'
 if (Test-Path -LiteralPath $stateFile) { try { $state = Get-Content -LiteralPath $stateFile -Raw | ConvertFrom-Json } catch { } }
 
+$setting = Read-Setting
+$quickOn = Test-OurSetting $setting
+$patched = $state -and (Test-Path -LiteralPath $exe) -and (Get-FileHash -LiteralPath $exe).Hash -eq $state.exeHash
+
 Line 'StremioMPV Relay diagnose'
 Field 'Date' (Get-Date).ToString('yyyy-MM-dd HH:mm')
 if ($pin) { Field 'Repo pinned libmpv' "$($pin.tag) ($($pin.mpvVersion))" }
+
+Run-Section 'Setup' {
+    Field 'Installed' $(if ($quickOn -and $patched) { 'quick and full at once: every script runs twice (run install-full.cmd again, which removes the quick one)' }
+        elseif ($quickOn) { 'quick (install.cmd)' }
+        elseif ($patched) { 'full (install-full.cmd)' }
+        elseif ($state) { 'full, but Stremio has lost the patch (it updated itself?): run install-full.cmd again' }
+        elseif (Test-QuickInstalled) { "quick, but Stremio's mpv config setting no longer points at it: run install.cmd again" }
+        else { 'none' })
+    Field "Stremio's mpv config" $(if (-not $setting) { 'default (none)' }
+        elseif (-not (Test-Path -LiteralPath $setting -PathType Leaf)) { "$setting (MISSING: the player starts without it)" }
+        else { $setting })
+    if ($quickOn -and (Test-Path -LiteralPath $exe) -and [version](Get-Item -LiteralPath $exe).VersionInfo.ProductVersion -lt $MinQuickVersion) {
+        Line "    this Stremio is older than $MinQuickVersion and doesn't read that setting: update it"
+    }
+    if (Test-Path -LiteralPath (Get-SettingBackup)) { Field 'Your own one, saved' (Read-Setting (Get-SettingBackup)) }
+}
 
 Run-Section 'Windows' {
     $cv = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
@@ -131,7 +147,7 @@ Run-Section 'Windows' {
     Field 'PowerShell' "$($PSVersionTable.PSVersion)"
     $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
     Field 'Running as admin' (YesNo ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)))
-    $sac = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Policy' -ErrorAction SilentlyContinue).VerifiedAndReputablePolicyState
+    $sac = Get-SmartAppControl
     $sacText = switch ("$sac") { '0' { 'off' } '1' { 'on' } '2' { 'evaluation' } default { 'not reported' } }
     Field 'Smart App Control' $sacText
     Field 'vulkan-1.dll present' (YesNo (Test-Path (Join-Path $env:SystemRoot 'System32\vulkan-1.dll')))
@@ -154,7 +170,7 @@ Run-Section 'Stremio' {
     if ($pin) { Field 'Pinned dll sha256' $pin.dllSha256 }
     $kind = if (-not $dllHash) { 'missing' }
             elseif ($pin -and $dllHash -eq $pin.dllSha256) { "the pinned build ($($pin.tag))" }
-            elseif (Test-Official $dll) { "Stremio's own signed libmpv (not patched, or Stremio updated itself)" }
+            elseif (Test-Official $dll) { "Stremio's own signed libmpv$(if (-not $quickOn) { ' (not patched, or Stremio updated itself)' })" }
             elseif ($state -and $dllHash -eq "$($state.dllHash)".ToLower()) { "the build in state.json ($($state.mpvTag))" }
             else { 'unknown build' }
     Field 'Installed libmpv is' $kind
@@ -165,7 +181,7 @@ Run-Section 'Stremio' {
 
 Run-Section 'Build folder' {
     Field 'Folder' $WorkDir
-    if (-not (Test-Path -LiteralPath $WorkDir)) { Line '    not found (install.cmd has not run yet, or another -WorkDir was used)'; return }
+    if (-not (Test-Path -LiteralPath $WorkDir)) { Line '    not found (only the full setup has one)'; return }
     if ($state) {
         foreach ($p in $state.PSObject.Properties | Sort-Object Name) { Field "state.json $($p.Name)" $p.Value }
     } elseif (Test-Path -LiteralPath $stateFile) { Line '    state.json unreadable' }
@@ -178,6 +194,7 @@ Run-Section 'Build folder' {
 }
 
 Run-Section 'Build tools' {
+    if ($quickOn -and -not $state) { Line '    not needed (quick setup)'; return }
     Field 'winget' $(if (Get-Command winget -ErrorAction SilentlyContinue) { 'found' } else { 'not found' })
     Field 'git' $(if (Get-Command git -ErrorAction SilentlyContinue) { First-Line git @('--version') } else { 'not found' })
     $rustup = Get-Command rustup -ErrorAction SilentlyContinue
@@ -210,11 +227,11 @@ Run-Section 'Config (%APPDATA%\stremio-mpv)' {
     if (Test-Path -LiteralPath $ca) {
         $n = @(Select-String -LiteralPath $ca -Pattern '^-----BEGIN CERTIFICATE-----').Count
         Field 'cacert.pem' "$n certificates, written $((Get-Item -LiteralPath $ca).LastWriteTime.ToString('yyyy-MM-dd HH:mm'))"
-    } else { Field 'cacert.pem' 'missing: https streams fail (run install.cmd)' }
+    } else { Field 'cacert.pem' 'missing: https streams fail (run the installer again)' }
     $line = Select-String -LiteralPath (Join-Path $ConfigDir 'mpv.conf') -Pattern '^\s*tls-ca-file\s*=\s*"?([^"]*)"?\s*$' -ErrorAction SilentlyContinue | Select-Object -Last 1
-    $caConf = if (-not $line) { 'not set: https streams fail (run install.cmd)' }
+    $caConf = if (-not $line) { 'not set: https streams fail (run the installer again)' }
         elseif (Test-Path -LiteralPath $line.Matches[0].Groups[1].Value -PathType Leaf) { 'set, file exists' }
-        else { 'set, but the file is missing: https streams fail (run install.cmd)' }
+        else { 'set, but the file is missing: https streams fail (run the installer again)' }
     Field 'tls-ca-file in mpv.conf' $caConf
     Field 'original-tracks.conf' (Same-AsRepo (Join-Path $ConfigDir 'script-opts\original-tracks.conf') (Join-Path $Repo 'config\script-opts\original-tracks.conf'))
     Field 'original-tracks.lua' (Same-AsRepo (Join-Path $ConfigDir 'scripts\original-tracks.lua') (Join-Path $Repo 'config\scripts\original-tracks.lua'))
@@ -222,14 +239,25 @@ Run-Section 'Config (%APPDATA%\stremio-mpv)' {
     $relayExe = Join-Path $ConfigDir 'relay\relay.exe'
     $relayMark = Join-Path $ConfigDir 'relay\relay.cs.sha256'
     $relaySrc = Join-Path $Repo 'tools\relay\relay.cs'
-    Field 'relay.exe' $(if (-not (Test-Path -LiteralPath $relayExe)) { 'missing: links play directly (run install.cmd)' }
+    Field 'relay.exe' $(if (-not (Test-Path -LiteralPath $relayExe)) { 'missing: links play directly (run the installer again)' }
         elseif ((Test-Path -LiteralPath $relaySrc) -and (Test-Path -LiteralPath $relayMark) -and [IO.File]::ReadAllText($relayMark).Trim() -eq (Get-FileHash -LiteralPath $relaySrc).Hash) { 'built from this repo' }
-        else { 'built from another version (run install.cmd)' })
-    Field 'stremio-autopatch.lua' (Same-AsRepo (Join-Path $ConfigDir 'scripts\stremio-autopatch.lua') (Join-Path $Repo 'config\scripts\stremio-autopatch.lua'))
-    $apPath = Join-Path $ConfigDir 'autopatch-path.txt'
-    Field 're-patch check' $(if (-not (Test-Path -LiteralPath $apPath)) { 'off (no autopatch-path.txt)' }
-        elseif (($p = [IO.File]::ReadAllText($apPath).Trim()) -and (Test-Path -LiteralPath $p)) { 'on' } else { 'on, but autopatch.ps1 is missing or moved (run install.cmd again)' })
-    Field 'autopatch task' (& (Join-Path $Repo 'tools\autopatch-task.ps1') -Status)
+        else { 'built from another version (run the installer again)' })
+    if (Test-Path -LiteralPath $relayExe) { $why = Test-Relay $relayExe; Field 'relay.exe starts' $(if ($why) { "NO: $why" } else { 'yes' }) }
+    if ($quickOn) {
+        $listed = @(Select-String -LiteralPath $setting -Pattern '^(include|script)="(.+)"' -ErrorAction SilentlyContinue | ForEach-Object { $_.Matches[0].Groups[2].Value })
+        $gone = @($listed | Where-Object { -not (Test-Path -LiteralPath $_) })
+        Field $QuickConf $(if ($gone) { "names files that are missing (run install.cmd again): $($gone -join ', ')" } else { "loads $(($listed | Split-Path -Leaf) -join ', ')" })
+    } else {
+        Field 'stremio-autopatch.lua' (Same-AsRepo (Join-Path $ConfigDir 'scripts\stremio-autopatch.lua') (Join-Path $Repo 'config\scripts\stremio-autopatch.lua'))
+        $apPath = Join-Path $ConfigDir 'autopatch-path.txt'
+        Field 're-patch check' $(if (-not (Test-Path -LiteralPath $apPath)) { 'off (no autopatch-path.txt)' }
+            elseif (($p = [IO.File]::ReadAllText($apPath).Trim()) -and (Test-Path -LiteralPath $p)) { 'on' } else { 'on, but autopatch.ps1 is missing or moved (run install-full.cmd again)' })
+        Field 'autopatch task' (& (Join-Path $Repo 'tools\autopatch-task.ps1') -Status)
+    }
+    $apBad = Join-Path $WorkDir 'autopatch-bad.txt'
+    if (Test-Path -LiteralPath $apBad) {
+        Field 're-patch given up on' "Stremio $(([IO.File]::ReadAllText($apBad).Trim() -split '\|')[0..1] -join ' with libmpv '): it didn't start (install-full.cmd tries again)"
+    }
     $apLog = Join-Path $WorkDir 'autopatch.log'
     if (Test-Path -LiteralPath $apLog) {
         Line '    -- last autopatch.log lines:'
@@ -272,14 +300,14 @@ Run-Section 'CDN speed (relay.log, last 7 days)' {
     }
     Line '    The relay uses 4 connections at once: trouble starts only if 4 x the lowest falls below what'
     Line "    your videos need (a 4K remux about 3-4 MB/s, see 'video needs' below). If it does for days,"
-    Line '    run your debrid service''s speed test (TorBox: torbox.app/speedtest) and pick the CDN it recommends.'
+    Line '    check if the service you stream from has a speed test and lets you pick another CDN.'
 }
 
 Run-Section "Player (pipe \\.\pipe\$Pipe)" {
     $client = New-Object System.IO.Pipes.NamedPipeClientStream('.', $Pipe, [System.IO.Pipes.PipeDirection]::InOut)
     try {
         try { $client.Connect(1500) }
-        catch { Line '    not available (Stremio not running, not patched, or input-ipc-server removed from mpv.conf)'; return }
+        catch { Line '    not available (Stremio not running, neither setup installed or loaded, or input-ipc-server removed from mpv.conf)'; return }
         $writer = New-Object System.IO.StreamWriter($client)
         $writer.AutoFlush = $true
         $reader = New-Object System.IO.StreamReader($client, [Text.Encoding]::UTF8)
@@ -299,6 +327,7 @@ Run-Section "Player (pipe \\.\pipe\$Pipe)" {
         foreach ($p in 'mpv-version', 'config-dir', 'options/curl-enabled', 'options/network-timeout', 'options/stream-lavf-o', 'options/tls-verify', 'options/tls-ca-file') {
             $r = Ask-Mpv ('["get_property_string","' + $p + '"]')
             if (-not $r) { Field $p 'no reply' }
+            elseif ($r.error -eq 'property not found' -and $p -like 'options/*') { Field $p "this libmpv doesn't have it" }
             elseif ($r.error -ne 'success') { Field $p "error: $($r.error)" }
             else { Field $p $r.data }
         }

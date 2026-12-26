@@ -1,37 +1,39 @@
 name: Bug report
-description: Something went wrong while installing, or Stremio misbehaves after patching.
+description: Something went wrong while installing, or Stremio misbehaves afterwards.
 labels: ["bug"]
 body:
   - type: markdown
     attributes:
       value: |
-        Thanks for reporting. Stream links can contain your debrid API key, so please never paste links, keys or the playback log here.
+        Thanks for reporting. Stream links can contain your account key, so please never paste links, keys or the playback log here.
 
-        Problems that also happen with the official, unpatched Stremio belong to Stremio: https://github.com/Stremio/stremio-bugs/issues
+        Problems that also happen with Stremio alone, without this project, belong to Stremio: https://github.com/Stremio/stremio-bugs/issues
   - type: dropdown
     id: area
     attributes:
       label: Area
       options:
-        - Installer (install.cmd or install.ps1)
+        - Quick setup (install.cmd)
+        - Full setup (install-full.cmd)
+        - restore.cmd
         - Playback stalls or stops
         - Wrong audio or subtitles
-        - Stremio broke after patching
+        - Stremio broke after installing
     validations:
       required: true
   - type: textarea
     id: what-happened
     attributes:
       label: What happened
-      description: What you did, what you expected and what happened instead. For installer problems, paste the last lines of the install.cmd window.
+      description: What you did, what you expected and what happened instead. For installer problems, paste the last lines of the installer's window.
     validations:
       required: true
   - type: input
     id: release
     attributes:
-      label: Release name
-      description: For stalls or wrong tracks, the name of the release you played as Stremio shows it, without any link.
-      placeholder: Show.Name.S01E02.1080p.WEB-DL.DDP5.1.H.264-GROUP
+      label: File name
+      description: For stalls or wrong tracks, the name of the file you played as Stremio shows it, without any link.
+      placeholder: big_buck_bunny_1080p_h264.mov
   - type: textarea
     id: diagnose
     attributes:

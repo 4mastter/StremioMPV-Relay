@@ -1,13 +1,13 @@
 """Range-capable HTTP server that breaks on purpose, to test how the player recovers.
 
-usage: python flaky_server.py FILE PORT MODE [--fault-at BYTES] [--slow-rate BYTES] [--tls CERT KEY]
+usage: python flaky_server.py FILE PORT MODE [--fault-at BYTES] [--slow-rate BYTES] [--block-seconds S] [--tls CERT KEY]
 
 each fault happens once, when a response reaches byte FAULT_AT of the file, whatever the
 client's request size is:
   ok         no faults
   close      the connection is reset there (tcp rst, a CDN dropping connections)
   fin        the connection is closed cleanly there: the client sees an early end of data
-  close503   like close, and the reconnection gets a 503 (what Real-Debrid does)
+  close503   like close, and the reconnection gets a 503 (some CDNs do this)
   503        like fin, and the reconnection gets a 503 (a request that starts past FAULT_AT
              before anything broke gets the 503 directly)
   stall      the server stops sending there and keeps the connection open (a hung connection)
@@ -17,10 +17,13 @@ client's request size is:
              reconnecting can't help
   maxage     any response open for more than 20 s is reset (not limited to once)
   idleclose  the connection is closed if the client stops reading for 5 s (full buffer)
+  block      at FAULT_AT every connection is reset, and so is every new one for --block-seconds,
+             like a cdn that blocks an address after too many connections
 
 with --tls it serves https with that certificate and key (pem), for the certificate checks.
 
-every fault is logged on a line starting with FAULT, so a runner can check it really happened.
+every fault is logged on a line starting with FAULT, so a runner can check it really happened, and
+every new tcp connection on a "conn N open" line, so it can count how many the client opened.
 """
 import argparse
 import http.server
@@ -31,7 +34,7 @@ import struct
 import threading
 import time
 
-MODES = ("ok", "close", "fin", "close503", "503", "stall", "slow", "slowall", "maxage", "idleclose")
+MODES = ("ok", "close", "fin", "close503", "503", "stall", "slow", "slowall", "maxage", "idleclose", "block")
 AT_OFFSET = ("close", "fin", "close503", "503", "stall", "slow")
 
 ap = argparse.ArgumentParser()
@@ -40,16 +43,22 @@ ap.add_argument("port", type=int)
 ap.add_argument("mode", choices=MODES)
 ap.add_argument("--fault-at", type=int, default=10 * 1024 * 1024)
 ap.add_argument("--slow-rate", type=int, default=24 * 1024)
+ap.add_argument("--block-seconds", type=float, default=15)
 ap.add_argument("--tls", nargs=2, metavar=("CERT", "KEY"))
 args = ap.parse_args()
 
 size = os.path.getsize(args.file)
 lock = threading.Lock()
-state = {"n": 0, "fired": False, "pending503": False}
+state = {"n": 0, "conns": 0, "fired": False, "pending503": False, "block_until": 0.0}
 
 
 def log(msg):
     print(f"{time.strftime('%H:%M:%S')} {msg}", flush=True)
+
+
+def blocked():
+    with lock:
+        return time.time() < state["block_until"]
 
 
 def take_fault():
@@ -67,6 +76,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pass
 
     def handle(self):
+        with lock:
+            state["conns"] += 1
+            c = state["conns"]
+        log(f"conn {c} open")
+        if blocked():
+            log(f"FAULT conn {c} -> reset (blocked)")
+            self.reset()
+            return
         try:
             super().handle()
         except ssl.SSLError as e:
@@ -144,8 +161,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     pos += len(chunk)
                     if slow:
                         time.sleep(len(chunk) / args.slow_rate)
+                    if mode == "block" and blocked():
+                        log(f"FAULT req {n} -> reset (blocked) after {pos - start} bytes")
+                        self.reset()
+                        return
                     if mode == "maxage" and time.time() - t0 > 20:
                         log(f"FAULT req {n} -> recycled after {pos - start} bytes")
+                        self.reset()
+                        return
+                    if pos == args.fault_at and mode == "block" and take_fault():
+                        with lock:
+                            state["block_until"] = time.time() + args.block_seconds
+                        log(f"FAULT req {n} -> reset at byte {pos}, blocking every connection for {args.block_seconds:g} s")
                         self.reset()
                         return
                     if pos != args.fault_at or mode not in AT_OFFSET or not take_fault():

@@ -1,87 +1,100 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-  Puts back Stremio's official signed files saved by install.ps1, and removes the scheduled task that
-  would put the patch back after Stremio updates.
+  Undoes install.cmd (the quick setup) or install-full.cmd (the full one), whichever is installed.
+.DESCRIPTION
+  Quick setup: puts Stremio's mpv config setting back as it was and deletes the config, scripts and relay
+  it installed, except the files you edited or added. Stremio's program files were never touched.
+  Full setup: puts back Stremio's official signed files saved by install-full.ps1, and removes the
+  scheduled task that would put the patch back after Stremio updates.
 .PARAMETER RemoveConfig  Also delete %APPDATA%\stremio-mpv (including your edits)
 .PARAMETER Yes           Don't ask before closing Stremio or deleting the config
+.PARAMETER ConfigDir     The config folder (testing only)
+.PARAMETER SettingsDir   Stremio's settings folder (testing only)
 #>
 param(
     [string]$StremioDir,
     [string]$WorkDir = "$env:USERPROFILE\stremio-mpv-build",
+    [string]$ConfigDir = (Join-Path $env:APPDATA 'stremio-mpv'),
+    [string]$SettingsDir = (Join-Path $env:APPDATA 'Stremio'),
     [switch]$RemoveConfig,
     [switch]$Yes
 )
 $ErrorActionPreference = 'Stop'
+$Repo = $PSScriptRoot
+. (Join-Path $Repo 'tools\player-config.ps1')
+. (Join-Path $Repo 'tools\quick-setup.ps1')
 
 function Ask($q) { if ($Yes) { return $true }; return (Read-Host "$q [y/N]") -match '^(y|yes|s|si)$' }
-function Test-Official([string]$path) {
-    if (-not (Test-Path -LiteralPath $path)) { return $false }
-    $s = Get-AuthenticodeSignature -LiteralPath $path
-    return ($s.Status -eq 'Valid' -and $s.SignerCertificate.Subject -like 'CN=Smart Code OOD*')
+function Close-Stremio($running) {
+    $running | ForEach-Object { [void]$_.CloseMainWindow() }
+    Start-Sleep 3
+    $running | Where-Object { -not $_.HasExited } | Stop-Process -Force
+    Start-Sleep 2
 }
 
-if (-not $StremioDir) {
-    $reg = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{DD3870DA-AF3C-4C73-B010-72944AB610C6}_is1' -ErrorAction SilentlyContinue
-    $StremioDir = if ($reg -and $reg.InstallLocation) { $reg.InstallLocation } else { "$env:LOCALAPPDATA\Programs\Stremio" }
-}
-$StremioDir = $StremioDir.TrimEnd('\')
+if (-not $StremioDir) { $StremioDir = Get-StremioDir }
+$StremioDir = $StremioDir.TrimEnd('\'); $WorkDir = $WorkDir.TrimEnd('\'); $ConfigDir = $ConfigDir.TrimEnd('\'); $SettingsDir = $SettingsDir.TrimEnd('\')
 
 # writes from a sandboxed app (e.g. an AI desktop app) may never reach the real folders
-$probe = Join-Path $env:APPDATA ("stremio-mpv-probe-" + [guid]::NewGuid().ToString('N') + '.tmp')
-$out = Join-Path $WorkDir ("probe-" + [guid]::NewGuid().ToString('N') + '.txt')
-try {
-    New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
-    [IO.File]::WriteAllText($probe, 'probe')
-    $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = "cmd.exe /c (if exist `"$probe`" (echo REAL) else (echo REDIRECTED)) > `"$out`"" }
-    if ($r.ReturnValue -ne 0) { throw "probe could not start" }
-    for ($i = 0; $i -lt 40 -and -not (Test-Path -LiteralPath $out); $i++) { Start-Sleep -Milliseconds 250 }
-    Start-Sleep -Milliseconds 300
-    if ((Get-Content -LiteralPath $out -ErrorAction SilentlyContinue) -match 'REDIRECTED') {
-        Write-Host "This shell is sandboxed and its changes may not reach the real folders. Double-click restore.cmd yourself." -ForegroundColor Yellow
-        exit 1
-    }
-} catch { } finally { Remove-Item -LiteralPath $probe, $out -ErrorAction SilentlyContinue }
-
-# first, so the task can't patch Stremio again behind the user's back
-try { & (Join-Path $PSScriptRoot 'tools\autopatch-task.ps1') -Remove }
-catch { Write-Host "Couldn't remove the scheduled task 'StremioMPV Relay autopatch' ($($_.Exception.Message)). Delete it in Task Scheduler." -ForegroundColor Yellow }
-# and the player script's pointer to autopatch.ps1, so closing stremio starts nothing either
-Remove-Item -LiteralPath (Join-Path $env:APPDATA 'stremio-mpv\autopatch-path.txt') -ErrorAction SilentlyContinue
-
-$exe = Join-Path $StremioDir 'stremio-shell-ng.exe'
-$ver = (Get-Item -LiteralPath $exe).VersionInfo.ProductVersion
-$backup = Join-Path $WorkDir "original-$ver"
-if (Test-Official $exe) {
-    Remove-Item -LiteralPath (Join-Path $WorkDir 'state.json') -ErrorAction SilentlyContinue
-    Write-Host "Stremio $ver is already the official signed build (probably updated itself). Nothing to restore." -ForegroundColor Green
-} elseif (-not ((Test-Official "$backup\stremio-shell-ng.exe") -and (Test-Official "$backup\libmpv-2.dll"))) {
-    Write-Host "No official backup for Stremio $ver in $backup." -ForegroundColor Yellow
-    Write-Host "Reinstall the official app from https://www.stremio.com/downloads to get the original files back."
+if (Test-Redirected @((Split-Path -Parent $ConfigDir)) (Split-Path -Parent $WorkDir)) {
+    Write-Host "This shell is sandboxed and its changes may not reach the real folders. Double-click restore.cmd yourself." -ForegroundColor Yellow
     exit 1
-} else {
-    $prefix = $StremioDir + '\'
-    $running = @(Get-Process stremio-shell-ng, stremio-runtime -ErrorAction SilentlyContinue |
-        Where-Object { $_.Path -and $_.Path.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) })
-    if ($running -and -not (Ask "Stremio is running. Close it now?")) { Write-Host "Close Stremio and run this again."; exit 1 }
-    # before stremio closes: the re-patch check waiting for this stremio wakes up then, and without
-    # state.json it leaves the restored files alone
-    Remove-Item -LiteralPath (Join-Path $WorkDir 'state.json') -ErrorAction SilentlyContinue
-    if ($running) {
-        $running | ForEach-Object { [void]$_.CloseMainWindow() }
-        Start-Sleep 3
-        $running | Where-Object { -not $_.HasExited } | Stop-Process -Force
-        Start-Sleep 2
-    }
-    Copy-Item -LiteralPath "$backup\stremio-shell-ng.exe" -Destination $exe -Force
-    Copy-Item -LiteralPath "$backup\libmpv-2.dll" -Destination (Join-Path $StremioDir 'libmpv-2.dll') -Force
-    Write-Host "Official Stremio $ver restored (signature: $((Get-AuthenticodeSignature -LiteralPath $exe).Status))." -ForegroundColor Green
 }
 
-if ($RemoveConfig) {
-    $cfg = Join-Path $env:APPDATA 'stremio-mpv'
-    if (Ask "Delete $cfg, including your edits?") {
-        Remove-Item -LiteralPath $cfg -Recurse -Force -ErrorAction SilentlyContinue
-        Write-Host "Removed $cfg"
+$quick = Test-QuickInstalled
+$full = -not $quick -or (Test-Path -LiteralPath (Join-Path $WorkDir 'state.json'))
+
+if ($quick) {
+    Step "Undoing the quick setup"
+    # a running relay keeps its exe locked. it ends with stremio
+    if (Get-RelayProcesses) {
+        $running = @(Get-StremioProcesses $StremioDir)
+        if ($running -and (Ask "Stremio is running. Close it now?")) { Close-Stremio $running }
+        for ($i = 0; $i -lt 20 -and (Get-RelayProcesses); $i++) { Start-Sleep -Milliseconds 500 }
+        if (Get-RelayProcesses) { Write-Host "The relay is still in use. Quit Stremio from its tray icon and run this again. Nothing was changed."; exit 1 }
+    }
+    if (-not (Remove-QuickSetup)) { Write-Host "Close that program (or Stremio) and run restore.cmd again to delete the rest." -ForegroundColor Yellow; exit 1 }
+    if (-not $full) {
+        if (Get-StremioProcesses $StremioDir) { Write-Host "Done. Quit Stremio from its tray icon and open it again." -ForegroundColor Green }
+        else { Write-Host "Done. Stremio works as before the install." -ForegroundColor Green }
+    }
+}
+
+if ($full) {
+    # first, so the task can't patch Stremio again behind the user's back
+    Remove-FullTriggers
+
+    $exe = Join-Path $StremioDir 'stremio-shell-ng.exe'
+    $here = Test-Path -LiteralPath $exe
+    $ver = if ($here) { (Get-Item -LiteralPath $exe).VersionInfo.ProductVersion }
+    $backup = Join-Path $WorkDir "original-$ver"
+    if (-not $here) {
+        Remove-Item -LiteralPath (Join-Path $WorkDir 'state.json') -ErrorAction SilentlyContinue
+        Write-Host "Stremio isn't installed in $StremioDir. Nothing to restore." -ForegroundColor Green
+    } elseif (Test-Official $exe) {
+        Remove-Item -LiteralPath (Join-Path $WorkDir 'state.json') -ErrorAction SilentlyContinue
+        Write-Host "Stremio $ver is already the official signed build (probably updated itself). Nothing to restore." -ForegroundColor Green
+    } elseif (-not ((Test-Official "$backup\stremio-shell-ng.exe") -and (Test-Official "$backup\libmpv-2.dll"))) {
+        Write-Host "No official backup for Stremio $ver in $backup." -ForegroundColor Yellow
+        Write-Host "Reinstall the official app from https://www.stremio.com/downloads to get the original files back."
+        exit 1
+    } else {
+        $running = @(Get-StremioProcesses $StremioDir)
+        if ($running -and -not (Ask "Stremio is running. Close it now?")) { Write-Host "Close Stremio and run this again."; exit 1 }
+        # before stremio closes: the re-patch check waiting for this stremio wakes up then, and without
+        # state.json it leaves the restored files alone
+        Remove-Item -LiteralPath (Join-Path $WorkDir 'state.json') -ErrorAction SilentlyContinue
+        if ($running) { Close-Stremio $running }
+        Copy-Item -LiteralPath "$backup\stremio-shell-ng.exe" -Destination $exe -Force
+        Copy-Item -LiteralPath "$backup\libmpv-2.dll" -Destination (Join-Path $StremioDir 'libmpv-2.dll') -Force
+        Write-Host "Official Stremio $ver restored (signature: $((Get-AuthenticodeSignature -LiteralPath $exe).Status))." -ForegroundColor Green
+    }
+}
+
+if ($RemoveConfig -and (Test-Path -LiteralPath $ConfigDir)) {
+    if (Ask "Delete $ConfigDir, including your edits?") {
+        Remove-Item -LiteralPath $ConfigDir -Recurse -Force -ErrorAction SilentlyContinue
+        Write-Host "Removed $ConfigDir"
     }
 }

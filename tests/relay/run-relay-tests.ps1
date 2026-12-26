@@ -37,7 +37,7 @@ param(
     [string]$WorkDir = (Join-Path ([IO.Path]::GetTempPath()) 'stremiompv-relay-tests'),
     [string]$Conf = (Join-Path $PSScriptRoot '..\..\config\mpv.conf'),
     [string[]]$Modes = @('ok', 'close', 'fin', 'close503', '503', 'stall', 'slow', 'slowall', 'tls-ok', 'tls-slow'),
-    [string[]]$HashModes = @('ok', 'close', 'fin', 'stall', 'slow'),
+    [string[]]$HashModes = @('ok', 'close', 'fin', 'stall', 'slow', 'block'),
     [int]$Duration = 120,
     [int]$PlaySeconds = 60,
     [int]$Connections = 4
@@ -97,11 +97,38 @@ if (-not (Test-Path -LiteralPath $video)) {
     Move-Item -LiteralPath "$video.part" -Destination $video -Force
 }
 $size = (Get-Item -LiteralPath $video).Length
+# a second video, many times the size of the cache the "no reading ahead" check gives the player:
+# uncompressed frames, so it takes ffmpeg a moment and about 200 MB of disk
+$bigSeconds = 90
+$pullSeconds = 25
+$bigVideo = Join-Path $videoDir "video-raw-$($bigSeconds)s.mkv"
+if (-not (Test-Path -LiteralPath $bigVideo)) {
+    $Ffmpeg = Resolve-Ffmpeg $Ffmpeg
+    Write-Section "Generating a $bigSeconds s uncompressed test video"
+    $a = @('-y', '-nostdin', '-hide_banner', '-loglevel', 'error',
+           '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=25',
+           '-f', 'lavfi', '-i', 'sine=frequency=330:sample_rate=48000',
+           '-t', "$bigSeconds", '-map', '0:v', '-map', '1:a', '-c:v', 'rawvideo', '-pix_fmt', 'yuv420p',
+           '-c:a', 'aac', '-b:a', '96k', '-f', 'matroska', "$bigVideo.part")
+    if ((Invoke-Native $Ffmpeg $a) -ne 0) { throw 'ffmpeg failed to generate the uncompressed test video' }
+    Move-Item -LiteralPath "$bigVideo.part" -Destination $bigVideo -Force
+}
+$bigSize = (Get-Item -LiteralPath $bigVideo).Length
 $faultAt = [long]($size * 0.3)
 $bitrate = $size / $Duration
 # slow: one connection at a tenth of the bitrate, which the relay must replace. slowall: every
 # connection at 0.6 x the bitrate, so only several at once keep up (4 x 0.6 = 2.4 x)
 $slowRate = @{ slow = [long]($bitrate / 10); slowall = [long]($bitrate * 0.6) }
+# block: how long the server resets every connection
+$blockSeconds = 15
+# burst: a file far bigger than the video, read at full speed in small pieces, for the request limit
+$burstFile = Join-Path $relayDir 'burst.bin'
+$burstSize = 320MB
+$burstPiece = 4MB
+if (-not (Test-Path -LiteralPath $burstFile) -or (Get-Item -LiteralPath $burstFile).Length -ne $burstSize) {
+    $fs = [IO.File]::Create($burstFile)
+    try { $fs.SetLength($burstSize) } finally { $fs.Close() }
+}
 Write-Host "    video: $video ($([math]::Round($size / 1MB, 1).ToString($inv)) MB, $([math]::Round($bitrate / 1KB).ToString($inv)) KB/s); faults at byte $faultAt (30%)"
 
 # ------------------------------------------------------------------ certificates for https
@@ -147,7 +174,7 @@ end)
 '@.Replace("`r`n", "`n"))
 
 # a second test server for what flaky_server.py doesn't do. expire: /link redirects to a cdn url that
-# serves 3 requests and then answers 403, like a debrid link that expired (a count, not a time, so it
+# serves 3 requests and then answers 403, like a link that expired (a count, not a time, so it
 # happens whatever the speed). noranges: ignores Range
 $linkServer = Join-Path $relayDir 'link_server.py'
 [IO.File]::WriteAllText($linkServer, @'
@@ -313,11 +340,19 @@ function Find-Leak([string]$Path, [int]$UpstreamPort, [string[]]$Secrets) {
 function Get-RequestLine([string]$Path) {
     if (-not (Test-Path -LiteralPath $Path)) { return @() }
     foreach ($l in (Read-SharedText $Path) -split "`r?`n") {
-        if ($l -match '-> (\d+).*, sent (\d+) in ([\d.]+) s \(([\d.]+) MB/s\), connections (\d+), hedged (\d+), retries (\d+)(?:, cdn [\d.]+ MB/s per connection)?: (.*)$') {
+        if ($l -match '-> (\d+).*, sent (\d+) in ([\d.]+) s \(([\d.]+) MB/s\), requests (\d+), connections (\d+), hedged (\d+), retries (\d+)(?:, cdn [\d.]+ MB/s per connection)?: (.*)$') {
             [pscustomobject]@{ Status = [int]$Matches[1]; Sent = [long]$Matches[2]; Seconds = [double]::Parse($Matches[3], $inv)
-                MBps = [double]::Parse($Matches[4], $inv); Connections = [int]$Matches[5]; Hedged = [int]$Matches[6]; Retries = [int]$Matches[7]; Outcome = $Matches[8] }
+                MBps = [double]::Parse($Matches[4], $inv); Requests = [int]$Matches[5]; Connections = [int]$Matches[6]; Hedged = [int]$Matches[7]
+                Retries = [int]$Matches[8]; Outcome = $Matches[9] }
         }
     }
+}
+
+# what the test server saw: http requests, tcp connections, and connections it reset while blocking
+function Get-ServerCounts([string]$Path) {
+    $lines = @(Get-Content -LiteralPath $Path -ErrorAction SilentlyContinue | ForEach-Object { $_ -split '(?=\d\d:\d\d:\d\d )' } | Where-Object { $_ })
+    [pscustomobject]@{ Requests = @($lines -match ' req \d+ range ').Count; Conns = @($lines -match ' conn \d+ open').Count
+        Blocked = @($lines -cmatch ' FAULT conn \d+ -> reset \(blocked\)').Count }
 }
 
 # ------------------------------------------------------------------ servers and relays
@@ -328,18 +363,20 @@ $all = @()
 function Add-Check([string]$Name, [string]$Problem, [string]$Detail) {
     [void]$checks.Add([pscustomobject]@{ Check = $Name; Result = $(if ($Problem) { 'FAIL' } else { 'PASS' }); Detail = $(if ($Problem) { $Problem } else { $Detail }) })
 }
-$exitParent = $null; $exitIdle = $null; $parentProc = $null
+$exitParent = $null; $exitIdle = $null; $parentProc = $null; $noticePlayer = $null; $noticeSrv = $null; $pullPlayer = $null; $pullSrv = $null; $offline = $null
 try {
     $jobs = @(foreach ($m in $Modes) { [pscustomobject]@{ Name = "play-$m"; Mode = $m; Kind = 'play' } }) +
             @(foreach ($m in @($HashModes) + 'expire', 'noranges') { [pscustomobject]@{ Name = "get-$m"; Mode = $m; Kind = 'get' } }) +
-            @([pscustomobject]@{ Name = 'api'; Mode = 'ok'; Kind = 'api' }, [pscustomobject]@{ Name = 'cancel'; Mode = 'slowall'; Kind = 'cancel' })
+            @([pscustomobject]@{ Name = 'api'; Mode = 'ok'; Kind = 'api' }, [pscustomobject]@{ Name = 'cancel'; Mode = 'slowall'; Kind = 'cancel' },
+              [pscustomobject]@{ Name = 'burst'; Mode = 'ok'; Kind = 'burst' })
     foreach ($j in $jobs) {
         $port = Get-FreeTcpPort
         $tls = $j.Mode -like 'tls-*'
         $fault = $j.Mode -replace '^tls-', ''
         if ($fault -in 'expire', 'noranges') { $srvArgs = @('-I', '-u', $linkServer, $video, "$port", $fault) }
-        else { $srvArgs = @('-I', '-u', $server, $video, "$port", $fault, '--fault-at', "$faultAt") }
+        else { $srvArgs = @('-I', '-u', $server, $(if ($j.Kind -eq 'burst') { $burstFile } else { $video }), "$port", $fault, '--fault-at', "$faultAt") }
         if ($slowRate[$fault]) { $srvArgs += @('--slow-rate', "$($slowRate[$fault])") }
+        if ($fault -eq 'block') { $srvArgs += @('--block-seconds', "$blockSeconds") }
         if ($tls) { $srvArgs += @('--tls', "$certDir\server.pem", "$certDir\server.key") }
         $srv = Start-LoggedProcess -FilePath $Python -Arguments $srvArgs -LogBase (Join-Path $logDir "server-$($j.Name)")
         $j | Add-Member -NotePropertyName Port -NotePropertyValue $port
@@ -354,6 +391,9 @@ try {
         if ($j.Kind -eq 'api') { $extra += @('--port', "$(Get-FreeTcpPort)", '--token', '0123456789abcdef0123456789abcdef') }
         if ($j.Kind -eq 'cancel') { $extra += @('--port', "$(Get-FreeTcpPort)", '--token', 'fedcba9876543210fedcba9876543210') }
         if ($j.Kind -eq 'play') { $extra += @('--connections', "$Connections") }
+        # small pieces, or the whole file arrives before the link has served its 3 requests
+        if ($j.Mode -eq 'expire') { $extra += @('--chunk-mb', '2') }
+        if ($j.Kind -eq 'burst') { $extra += @('--chunk-mb', "$($burstPiece / 1MB)") }
         $j | Add-Member -NotePropertyName Relay -NotePropertyValue (Start-Relay $j.Name $extra)
     }
     # relays that must exit by themselves: when their parent ends, and when idle
@@ -374,6 +414,8 @@ try {
         $p = Start-LoggedProcess -FilePath "$env:SystemRoot\System32\curl.exe" -Arguments @('-sS', '-o', $out, (Get-RelayUrl $j.Relay $j.Upstream)) -LogBase (Join-Path $logDir "curl-$($j.Mode)")
         [pscustomobject]@{ Job = $j; Process = $p; Out = $out }
     }
+    $burst = $all | Where-Object Kind -eq 'burst'
+    $burstCurl = Start-LoggedProcess -FilePath "$env:SystemRoot\System32\curl.exe" -Arguments @('-sS', '-o', 'NUL', (Get-RelayUrl $burst.Relay $burst.Upstream)) -LogBase (Join-Path $logDir 'curl-burst')
 
     # -------------------------------------------------------------- answers to single requests
     Write-Section 'Checking single requests'
@@ -449,6 +491,33 @@ try {
         elseif ($r.Status -ne 206 -or -not (Test-SameBytes $r.Body (Read-FileRange $video 1000 1000))) { "status $($r.Status) after the restart" }
     Add-Check 'restart on the same port' $problem "same port and token right after a kill mid-transfer; bytes=1000-1999 ok"
 
+    # a badly interleaved mp4 makes the player read ~60 KB and close, over and over: each such read must
+    # cost about one upstream connection, not one per --connections (a cdn resets them all after a burst)
+    Start-Sleep -Milliseconds 500
+    $before = Get-ServerCounts $srvOut
+    $reads = 20
+    $path = ([Uri](Get-RelayUrl $cancel.Relay $cancel.Upstream)).PathAndQuery
+    for ($i = 0; $i -lt $reads; $i++) {
+        $c = New-Object Net.Sockets.TcpClient
+        $c.Connect('127.0.0.1', [int]$cancel.Relay.Info.port)
+        $st = $c.GetStream()
+        $st.ReadTimeout = 15000
+        $q = [Text.Encoding]::ASCII.GetBytes("GET $path HTTP/1.1`r`nHost: 127.0.0.1`r`nRange: bytes=$([long]($size / 40) * $i + 12345)-`r`n`r`n")
+        $st.Write($q, 0, $q.Length)
+        $got = 0
+        while ($got -lt 61440) { $n = $st.Read($buf, 0, $buf.Length); if ($n -le 0) { break }; $got += $n }
+        $c.Close()
+        Start-Sleep -Milliseconds 100
+    }
+    Start-Sleep -Milliseconds 2500
+    $after = Get-ServerCounts $srvOut
+    $used = $after.Requests - $before.Requests
+    $opened = $after.Conns - $before.Conns
+    # each read leaves its connection to the next one once the short first piece has arrived
+    $problem = if ($used -gt 2 * $reads) { "$used upstream requests for $reads short reads" }
+        elseif ($opened -gt $reads / 2) { "$opened new connections for $reads short reads" }
+    Add-Check 'short reads' $problem "$used upstream requests and $opened new connections for $reads reads of 60 KB"
+
     foreach ($g in $gets) {
         if (-not $g.Process.WaitForExit(120000)) { Stop-ProcessTree $g.Process }
         $secs = ($g.Process.ExitTime - $g.Process.StartTime).TotalSeconds
@@ -462,11 +531,75 @@ try {
         if (-not $problem -and $g.Job.Mode -in 'stall', 'slow' -and (-not $req.Hedged -or $secs -gt 12)) {
             $problem = "the $($g.Job.Mode) connection wasn't replaced in time ($([int]$secs) s, hedged $($req.Hedged))"
         }
+        $srv = Get-ServerCounts (Join-Path $logDir "server-$($g.Job.Name).out")
+        # kept-alive connections: a new tcp connection (and tls handshake) per piece is what made one
+        # cdn block the address. a fault-free download needs about one per parallel connection
+        if (-not $problem -and $g.Job.Mode -eq 'ok' -and $srv.Conns -gt 2 * $Connections) {
+            $problem = "$($srv.Conns) tcp connections for $($srv.Requests) requests"
+        }
+        # a server that resets every connection must not be hammered: about one try a second at most
+        if (-not $problem -and $g.Job.Mode -eq 'block' -and $srv.Blocked -gt $blockSeconds) {
+            $problem = "$($srv.Blocked) connections tried in $blockSeconds s while the server reset them all"
+        }
+        # whether it got to mark the block in these 15 s depends on timing (the 30 s "block notice" check
+        # is the one that needs the mark), but a mark must not outlive the block
+        if (-not $problem -and $g.Job.Mode -eq 'block' -and (Test-Path -LiteralPath "$($g.Job.Relay.Ready).blocked")) {
+            $problem = 'the .blocked file is still there after the download'
+        }
         $label = @{ expire = 'expiring redirect'; noranges = 'no range support' }[$g.Job.Mode]
+        # link_server.py (expire, noranges) doesn't count connections
+        $detail = if ($srv.Conns) { '{2} requests on {3} tcp connections' + $(if ($g.Job.Mode -eq 'block') { ' ({5} tried while blocked)' }) } else { '' }
         Add-Check "download ($(if ($label) { $label } else { $g.Job.Mode }))" $problem ([string]::Format($inv,
-            'identical, {0:0.0} s, {1:0.00} MB/s, connections {2}, hedged {3}, retries {4}', $secs, $req.MBps, $req.Connections, $req.Hedged, $req.Retries))
+            "identical, {0:0.0} s, {1:0.00} MB/s, $(if ($detail) { "$detail, " })hedged {4}", $secs, $req.MBps, $srv.Requests, $srv.Conns, $req.Hedged, $srv.Blocked))
         if (Test-Path -LiteralPath $g.Out) { Remove-Item -LiteralPath $g.Out }
     }
+
+    # a player sometimes reads gigabytes in one go, far more than its cache holds. the relay must not
+    # turn that into requests at the server's speed: some 300 within a minute made one cdn block the
+    # address for a quarter of an hour. it allows itself 30 at once and 2 a second after that
+    if (-not $burstCurl.WaitForExit(180000)) { Stop-ProcessTree $burstCurl }
+    $secs = ($burstCurl.ExitTime - $burstCurl.StartTime).TotalSeconds
+    $burstLog = @(Get-Content -LiteralPath (Join-Path $logDir 'server-burst.out') -ErrorAction SilentlyContinue | ForEach-Object { $_ -split '(?=\d\d:\d\d:\d\d )' } | Where-Object { $_ })
+    $times = @($burstLog | Where-Object { $_ -match '^(\d\d):(\d\d):(\d\d) req \d+ range ' } | ForEach-Object { [int]$Matches[1] * 3600 + [int]$Matches[2] * 60 + [int]$Matches[3] })
+    # requests in flight at once, from the order of the server's lines: download services advise 4 or less
+    $open = 0; $mostOpen = 0
+    foreach ($l in $burstLog) {
+        if ($l -match ' req \d+ range ') { $open++; if ($open -gt $mostOpen) { $mostOpen = $open } }
+        elseif ($l -match ' req \d+ -> ') { $open-- }
+    }
+    # the server's clock has whole seconds (and may pass midnight): 10 s on it are up to 11 s
+    for ($i = 1; $i -lt $times.Count; $i++) { if ($times[$i] -lt $times[$i - 1]) { $times[$i] += 86400 } }
+    $worst = 0
+    foreach ($t in $times) { $n = @($times | Where-Object { $_ -ge $t -and $_ -le $t + 10 }).Count; if ($n -gt $worst) { $worst = $n } }
+    $allowed = 30 + 2 * 11 + 2
+    $pieces = [int][math]::Ceiling($burstSize / $burstPiece)
+    $req = Get-RequestLine (Join-Path $logDir 'relay-burst.log') | Sort-Object Sent -Descending | Select-Object -First 1
+    $problem = if ($burstCurl.ExitCode -ne 0) { "curl exit code $($burstCurl.ExitCode): $(Get-Content -LiteralPath (Join-Path $logDir 'curl-burst.err') -Raw)" }
+        elseif (-not $req -or $req.Sent -ne $burstSize) { "the relay sent $($req.Sent) of $burstSize bytes" }
+        elseif ($worst -gt $allowed) { "$worst requests within 10 s (at most $allowed allowed)" }
+        # waiting for a slot must not count as a slow server, which would make the pieces smaller
+        elseif ($times.Count -gt $pieces + 16) { "$($times.Count) requests for $pieces pieces of $($burstPiece / 1MB) MB" }
+        elseif ($mostOpen -gt 4) { "$mostOpen requests in flight at once (at most 4 allowed)" }
+    Add-Check 'request limit' $problem ([string]::Format($inv, '{0} MB at full speed: {1} requests in {2:0} s, at most {3} within 10 s ({4} allowed) and {6} at once, {5:0.0} MB/s',
+        $burstSize / 1MB, $times.Count, $secs, $worst, $allowed, $req.MBps, $mostOpen))
+
+    # -------------------------------------------------------------- no network
+    # a name that can't be looked up is what a wi-fi drop looks like: six requests at once keep trying at
+    # their own pace, and the relay must not take it for a server that blocks this address
+    Write-Section 'Without a network (12 s)'
+    $offline = Start-Relay 'offline'
+    Wait-Relay $offline
+    $offUrl = Get-RelayUrl $offline 'http://no-such-server.invalid/video.mkv'
+    $offReqs = @(1..6 | ForEach-Object { $q = [Net.HttpWebRequest]::Create($offUrl); $q.Proxy = $null; $q.ConnectionGroupName = "$_"; $q.Timeout = 60000; [pscustomobject]@{ Request = $q; Result = $q.BeginGetResponse($null, $null) } })
+    $marked = $false
+    for ($i = 0; $i -lt 48; $i++) { Start-Sleep -Milliseconds 250; $marked = $marked -or (Test-Path -LiteralPath "$($offline.Ready).blocked") }
+    $offReqs | ForEach-Object { $_.Request.Abort() }
+    $offLog = Read-SharedText (Join-Path $logDir 'relay-offline.log')
+    $offTries = [regex]::Matches($offLog, 'resolve: .*HostNotFound|resolve: .*TryAgain|resolve: .*NoData').Count
+    $problem = if ($marked -or $offLog -match 'refuses every connection') { 'taken for a server that blocks this address' }
+        elseif ($offLog -match 'no new ones for') { 'connections were paused' }
+        elseif ($offTries -lt 12) { "only $offTries failed lookups in the log" }
+    Add-Check 'no network' $problem "$offTries failed lookups, no pause and no block mark"
 
     # -------------------------------------------------------------- real-time playback
     Write-Section "Playing $PlaySeconds s in real time through the relay: $($Modes -join ', ')"
@@ -477,12 +610,63 @@ try {
         $p = Start-LoggedProcess -FilePath $Mpv -Arguments $a -LogBase (Join-Path $logDir "mpv-$($j.Mode)")
         $runs += [pscustomobject]@{ Job = $j; Player = $p; Watch = [Diagnostics.Stopwatch]::StartNew(); Hung = $false }
     }
+    # the player's own script, with the relay it starts itself, against a server that blocks the address for
+    # 45 s: the relay marks the block and stream-watchdog.lua has to notice and say so. (45 s because a
+    # reset on a local connection with unread data can take the relay its 15 s read timeout to see, and
+    # the mark comes with the third pause after that)
+    $noticePort = Get-FreeTcpPort
+    $noticeSrv = Start-LoggedProcess -FilePath $Python -Arguments @('-I', '-u', $server, $video, "$noticePort", 'block', '--fault-at', "$faultAt", '--block-seconds', '45') -LogBase (Join-Path $logDir 'server-notice')
+    if (-not (Wait-TcpPort $noticePort 60000)) { throw "the test server for the block notice didn't start (see $logDir\server-notice.err)" }
+    $watchdog = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..\config\scripts\stream-watchdog.lua')).ProviderPath
+    $a = @('--no-config', '--vo=null', '--ao=null', '--msg-color=no', '--msg-level=all=warn,stream_watchdog=info', "--script=$watchdog",
+           '--script-opts-append=stream-watchdog-allow_local=yes', "--script-opts-append=stream-watchdog-relay_exe=$relayExe",
+           "--script-opts-append=stream-watchdog-relay_log=$(Join-Path $logDir 'relay-notice.log')", "--end=$PlaySeconds") + $netArgs + "http://127.0.0.1:$noticePort/video.mkv"
+    $noticePlayer = Start-LoggedProcess -FilePath $Mpv -Arguments $a -LogBase (Join-Path $logDir 'mpv-notice')
+    # the same script and relay on a file much bigger than the player's cache (cut to 16 MiB here): the
+    # server may only be asked for about what the player reads. on windows builds where a connection to
+    # 127.0.0.1 takes data nobody reads (26300 does), a relay that sends until the connection is full
+    # fetches the whole file instead; the script makes the player ask it for 16 MB at a time
+    $pullPort = Get-FreeTcpPort
+    $pullSrv = Start-LoggedProcess -FilePath $Python -Arguments @('-I', '-u', $server, $bigVideo, "$pullPort", 'ok') -LogBase (Join-Path $logDir 'server-pull')
+    if (-not (Wait-TcpPort $pullPort 60000)) { throw "the test server for the big file didn't start (see $logDir\server-pull.err)" }
+    $a = @('--no-config', '--vo=null', '--ao=null', '--msg-color=no', '--msg-level=all=warn,stream_watchdog=info', "--script=$watchdog",
+           '--script-opts-append=stream-watchdog-allow_local=yes', "--script-opts-append=stream-watchdog-relay_exe=$relayExe",
+           "--script-opts-append=stream-watchdog-relay_log=$(Join-Path $logDir 'relay-pull.log')") + $netArgs +
+         @('--demuxer-max-bytes=16MiB', '--demuxer-max-back-bytes=4MiB', "--end=$pullSeconds", "http://127.0.0.1:$pullPort/video.mkv")
+    $pullPlayer = Start-LoggedProcess -FilePath $Mpv -Arguments $a -LogBase (Join-Path $logDir 'mpv-pull')
     while (@($runs | Where-Object { -not $_.Player.HasExited -and -not $_.Hung }).Count) {
         foreach ($r in $runs) {
             if (-not $r.Player.HasExited -and -not $r.Hung -and $r.Watch.Elapsed.TotalSeconds -gt $limit) { Stop-ProcessTree $r.Player; $r.Hung = $true }
         }
         Start-Sleep -Milliseconds 250
     }
+    if (-not $noticePlayer.WaitForExit(20000)) { Stop-ProcessTree $noticePlayer }
+    $noticeOut = @(Get-Content -LiteralPath (Join-Path $logDir 'mpv-notice.out'), (Join-Path $logDir 'mpv-notice.err') -ErrorAction SilentlyContinue) -join "`n"
+    $noticeRelay = if (Test-Path -LiteralPath (Join-Path $logDir 'relay-notice.log')) { Read-SharedText (Join-Path $logDir 'relay-notice.log') } else { '' }
+    $problem = if ($noticeOut -notmatch 'playing through the relay') { 'the script did not play through the relay' }
+        elseif ($noticeRelay -notmatch 'the server refuses every connection') { 'the relay never marked the server as blocking' }
+        elseif ($noticeOut -notmatch 'the server is refusing connections') { "the player's script never noticed the block" }
+    Add-Check 'block notice' $problem 'relay marked the block, stream-watchdog.lua noticed it'
+    if (-not $pullPlayer.WaitForExit(20000)) { Stop-ProcessTree $pullPlayer }
+    Start-Sleep -Milliseconds 500
+    $served = 0L
+    $ranges = @{}
+    foreach ($l in @(Get-Content -LiteralPath (Join-Path $logDir 'server-pull.out') -ErrorAction SilentlyContinue | ForEach-Object { $_ -split '(?=\d\d:\d\d:\d\d )' } | Where-Object { $_ })) {
+        if ($l -match ' req (\d+) range (\d+)-(\d+)') { $ranges[$Matches[1]] = [long]$Matches[3] - [long]$Matches[2] + 1 }
+        elseif ($l -match ' req (\d+) -> complete') { $served += $ranges[$Matches[1]] }
+        elseif ($l -match ' req (\d+) -> client gone after (\d+) bytes') { $served += [long]$Matches[2] }
+    }
+    $pullOut = @(Get-Content -LiteralPath (Join-Path $logDir 'mpv-pull.out'), (Join-Path $logDir 'mpv-pull.err') -ErrorAction SilentlyContinue) -join "`n"
+    $pullRelay = if (Test-Path -LiteralPath (Join-Path $logDir 'relay-pull.log')) { Read-SharedText (Join-Path $logDir 'relay-pull.log') } else { '' }
+    $pieces = [regex]::Matches($pullRelay, ' GET bytes=\d+-\d+ ').Count
+    # what the player reads: its cache (16 + 4 MiB) and the seconds played; one 16 MB request may be in flight
+    $bigRate = $bigSize / $bigSeconds
+    $limit = [long](20MB + $pullSeconds * $bigRate + 16MB + 24MB)
+    $problem = if ($pullOut -notmatch 'playing through the relay') { 'the script did not play through the relay' }
+        elseif ($pieces -lt 3) { "the player asked the relay for $pieces bounded ranges: ffmpeg's request_size isn't in effect" }
+        elseif ($served -gt $limit) { [string]::Format($inv, 'the server sent {0:0} MB while the player needed about {1:0} MB (at most {2:0} allowed)', $served / 1MB, (20MB + $pullSeconds * $bigRate) / 1MB, $limit / 1MB) }
+    Add-Check 'no reading ahead of the player' $problem ([string]::Format($inv, '{0:0} MB file, {1} s played with a 16 MiB cache: the server sent {2:0} MB in {3} requests of the player (at most {4:0} MB allowed)',
+        $bigSize / 1MB, $pullSeconds, $served / 1MB, $pieces, $limit / 1MB))
     Start-Sleep -Seconds 1   # the relays log a request when the player has closed it
     foreach ($j in $all) {
         $j.Relay.Process.Refresh()
@@ -502,14 +686,17 @@ try {
     Add-Check 'exits with its parent' $problem $(if ($exitParent.Process.HasExited) { "exited $(($exitParent.Process.ExitTime - $parentProc.ExitTime).TotalSeconds.ToString('0.0', $inv)) s after its parent; ready file removed" })
     if (-not $exitIdle.Process.HasExited) { $problem = 'still running long after --idle-exit 5' }
     else {
-        $idle = ($exitIdle.Process.ExitTime - $exitIdle.Started).TotalSeconds
+        # from the process's own start: this script may notice the ready file late on a busy pc
+        $idle = ($exitIdle.Process.ExitTime - $exitIdle.Process.StartTime).TotalSeconds
         $problem = if ($idle -lt 4) { "exited after $($idle.ToString('0.0', $inv)) s, before --idle-exit 5" } elseif ($idle -gt 9) { "exited after $($idle.ToString('0.0', $inv)) s" } elseif (Test-Path -LiteralPath $exitIdle.Ready) { 'left its ready file behind' }
     }
-    Add-Check 'exits when idle (--idle-exit 5)' $problem $(if ($exitIdle.Process.HasExited) { "exited after $(($exitIdle.Process.ExitTime - $exitIdle.Started).TotalSeconds.ToString('0.0', $inv)) s; ready file removed" })
+    Add-Check 'exits when idle (--idle-exit 5)' $problem $(if ($exitIdle.Process.HasExited) { "exited after $(($exitIdle.Process.ExitTime - $exitIdle.Process.StartTime).TotalSeconds.ToString('0.0', $inv)) s; ready file removed" })
 } finally {
     foreach ($r in $runs) { Stop-ProcessTree $r.Player }
+    foreach ($x in $noticePlayer, $noticeSrv, $pullPlayer, $pullSrv) { if ($x) { Stop-ProcessTree $x } }
     foreach ($j in $all) { if ($j.Relay) { Stop-ProcessTree $j.Relay.Process }; Stop-ProcessTree $j.Server }
     foreach ($x in $exitParent, $exitIdle) { if ($x) { Stop-ProcessTree $x.Process } }
+    if ($offline) { Stop-ProcessTree $offline.Process }
     if ($parentProc) { Stop-ProcessTree $parentProc }
 }
 
@@ -530,7 +717,7 @@ $results = foreach ($r in $runs) {
         $stalls = [int]$Matches[4]; $early = [int]$Matches[5]; $waited = [double]::Parse($Matches[6], $inv); $ahead = $Matches[7]
     }
     $faults = @($srvLog | Where-Object { $_ -cmatch ' FAULT ' } | ForEach-Object { ($_ -csplit ' FAULT ', 2)[1] })
-    $requests = @($srvLog | Where-Object { $_ -match ' req \d+ range ' }).Count
+    $srvCounts = Get-ServerCounts (Join-Path $logDir "server-$($j.Name).out")
     $lines = @(Get-RequestLine (Join-Path $logDir "relay-$($j.Name).log"))
     $main = $lines | Sort-Object Sent -Descending | Select-Object -First 1
     $problem = if ($r.Hung) { "hung: still running after $limit s" }
@@ -547,7 +734,7 @@ $results = foreach ($r in $runs) {
         Mode = $j.Mode; Result = $(if ($problem) { 'FAIL' } else { 'PASS' })
         Reached = $(if ($null -ne $pos) { $pos.ToString('0.0', $inv) } else { '-' })
         Stalls = $stalls; Early = $early; Waited = $waited.ToString('0.0', $inv); 'Min ahead' = $ahead
-        Requests = $requests; Conns = ($lines | Measure-Object Connections -Sum).Sum
+        Requests = $srvCounts.Requests; Conns = $srvCounts.Conns
         Hedged = ($lines | Measure-Object Hedged -Sum).Sum; Retries = ($lines | Measure-Object Retries -Sum).Sum
         'MB/s' = $(if ($main) { $main.MBps.ToString('0.00', $inv) } else { '-' })
         'CPU s' = $j.Cpu.ToString('0.0', $inv); 'Peak MB' = $j.PeakMB
