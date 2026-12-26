@@ -324,7 +324,11 @@ Test-Case 'full, lost to an update, then quick' {
     Check 'quick after a full setup that an update undid' ($r.Code -eq 0 -and -not (Test-Path -LiteralPath "$($pc.Work)\state.json") -and -not (Test-Path -LiteralPath "$($pc.Config)\autopatch-path.txt") -and
         (Read-File $pc.Setting) -eq "$($pc.Config)\quick-setup.conf")
 }
-Test-Case 'quick, then full' {
+# install-full.ps1 refuses to run elevated, which is how github's runners run everything
+$elevated = (New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+$uacOn = (Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -Name EnableLUA -ErrorAction SilentlyContinue).EnableLUA -ne 0
+if ($elevated -and $uacOn) { Write-Host '    running as administrator: the cases that go from quick to full are skipped' }
+else { Test-Case 'quick, then full' {
     $pc = New-Pc 'to-full'
     Write-File $pc.Setting 'D:\mine.conf'
     $null = Install $pc
@@ -336,7 +340,7 @@ Test-Case 'quick, then full' {
         (Test-Path -LiteralPath "$($pc.Config)\mpv.conf") -and (Test-Path -LiteralPath "$($pc.Config)\scripts\stremio-autopatch.lua")) ([regex]::Match($r.Text, 'ERROR: .*').Value)
     $r = Invoke-Script $pc 'tools\diagnose.ps1' @('-Pipe', 'no-such-player', '-OutFile', (Join-Path $root 'diagnose-full.txt'))
     Check 'diagnose knows the full setup' ($r.Text -match 'Installed: +full \(' -and $r.Text -match 'autopatch task:') ([regex]::Match($r.Text, 'Installed:.*').Value)
-}
+} }
 $signed = Get-ChildItem -LiteralPath "$env:USERPROFILE\stremio-mpv-build" -Directory -Filter 'original-*' -ErrorAction SilentlyContinue |
     Where-Object { (Test-Path -LiteralPath "$($_.FullName)\stremio-shell-ng.exe") -and $_.Name -match '^original-(\d+\.\d+\.\d+)$' -and [version]$Matches[1] -ge [version]'5.0.28' } | Select-Object -Last 1
 if ($signed) {
